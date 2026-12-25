@@ -2838,7 +2838,6 @@ function init_rigid_ekmc_run(sys::RigidSystem, ff::SiteForceField; events::Int,
     # 3 T + 3 R, half-widths mc_δ / mc_δθ, ν = solvent_nu (default ladder_nu; required without a ladder), ν_D = ν
     slmoves = nothing
     if local_solvent
-        Pext === nothing || error("run_rigid_ekmc!: solvent L-moves are NVT only")
         overlap_fast_path && error("run_rigid_ekmc!: solvent L-moves are not implemented with the overlap fast path")
         νs = isnan(solvent_nu) ? ladder_nu : solvent_nu
         isfinite(νs) || error("run_rigid_ekmc!: local_solvent needs solvent_nu (or a ladder's ladder_nu)")
@@ -3247,6 +3246,8 @@ function advance_rigid_ekmc!(r::RigidEKMCRun, sys::RigidSystem, ff::SiteForceFie
             else
                 rigid_ekmc_volume_move!(ek, sys, ff, Pext, max_dV_current; p=p_cmp)
             end
+            # the COM rescaling changes every pair distance: all stored candidate energies are stale
+            slmoves === nothing || slm_rebuild_all!(slmoves, sys, ff)
             p_part_sum = 0.0; p_part_t = 0.0
             vol_moves += 1
         end
@@ -3391,7 +3392,8 @@ carry ΔU_intra unscaled by λ; counters in `lmoves`,
 residence diagnostics (`res_frac`, `pose_frac`) in `ladder_summary`. `local_solvent=true` gives every rigid molecule other than
 the fractional one rejection-free local moves (`SolventLocalMoves`, DESIGN §11.2 stage 2): slots `solvent_kinds` (default 3
 translations + 3 rotations), half-widths `solvent_a`/`solvent_θ` (default `mc_δ`/`mc_δθ`), per-candidate prefactor `solvent_nu`
-(default `ladder_nu`; required without a ladder) and per-molecule refresh rate `solvent_nuD` (default `solvent_nu`); NVT only.
+(default `ladder_nu`; required without a ladder) and per-molecule refresh rate `solvent_nuD` (default `solvent_nu`). In NPT every
+volume move is followed by a full rebuild of the candidate energies.
 `solvent_flexible=true` (with `local_solvent`) makes every molecule but the fractional one a mover, flexible molecules with
 single-site and torsion slots (DESIGN §14; default 3 T + 3 R + 4 S + 2 D, half-widths `solvent_site_a` (default
 `local_site_a`) and `solvent_φ` (default `mc_δθ`)); rigid movers in a mixture keep only their T/R slots, molecules without a
