@@ -531,15 +531,24 @@ function compute_g_rc(st, p; bin_width::Float64=0.02)::Float64
 end
 
 """
+    impulsive_pressure(ρ, rc, u_rc, g_rc)::Float64
+
+Pressure from the energy jump of the truncated (unshifted) potential at rc,
+ΔP_imp = (2π/3) ρ² rc³ u(rc) g(rc). With g(rc) = 1 and LJ this is Eq. 3.2.8 of Frenkel & Smit,
+(8π/3) ρ² [rc⁻⁹ - rc⁻³]. It is negative for u(rc) < 0.
+"""
+impulsive_pressure(ρ::Float64, rc::Float64, u_rc::Float64, g_rc::Float64)::Float64 =
+    (2.0 * π / 3.0) * ρ * ρ * rc * rc * rc * u_rc * g_rc
+
+"""
     pressure(st, p, T::Float64)::Float64
 
 Compute pressure from virial equation: P = ρ*T + (1/(3V))*W
 where W = Σ r_ij · f_ij is the virial.
 
-For both truncated and shifted LJ, if impulsive correction is enabled (reporting only),
-adds ΔP_imp = -(2π/3) * ρ² * rc³ * u(rc) * g(rc).
-Note: Even for shifted LJ, the force is discontinuous at rc, so impulsive correction
-may be needed for thermodynamic consistency with FEP pressure.
+For truncated LJ with `apply_impulsive_correction` (reporting only), adds `impulsive_pressure`.
+Shifted LJ needs no such term: u is continuous at rc, so its virial already equals -∂U/∂V, and
+the flag has no effect.
 """
 function pressure(st, p, T::Float64)::Float64
     N = st.N
@@ -554,18 +563,9 @@ function pressure(st, p, T::Float64)::Float64
         P_sampled += p.lrc_p
     end
     
-    # Add impulsive correction if enabled (reporting only)
-    # Note: This correction is reporting-only and does not affect the Hamiltonian
-    # Applies to both truncated and shifted LJ because the force is discontinuous at rc
-    # (even though shifted LJ has continuous potential, the force derivative is still discontinuous)
-    if p.apply_impulsive_correction
-        g_rc = compute_g_rc(st, p)
-        rc = p.rc
-        # For both truncated and shifted, u(rc) is the unshifted value at rc
-        # Compute u_unshifted(rc) = u_rc (which is stored in params)
-        u_rc_unshifted = p.u_rc
-        ΔP_imp = -(2.0 * π / 3.0) * ρ * ρ * rc * rc * rc * u_rc_unshifted * g_rc
-        P_sampled += ΔP_imp
+    # Impulsive correction (reporting only, does not affect the Hamiltonian): truncated LJ only
+    if p.apply_impulsive_correction && p.lj_model == :truncated
+        P_sampled += impulsive_pressure(ρ, p.rc, p.u_rc, compute_g_rc(st, p))
     end
     
     return P_sampled
@@ -601,13 +601,7 @@ function pressure_virial_corrected(st, p, T::Float64)::Tuple{Float64, Float64}
     end
     
     if p.apply_impulsive_correction && p.lj_model == :truncated
-        g_rc = compute_g_rc(st, p)
-        rc = p.rc
-        # For truncated LJ, u(rc) is the unshifted value at rc
-        u_rc_unshifted = p.u_rc
-        ΔP_imp = -(2.0 * π / 3.0) * ρ * ρ * rc * rc * rc * u_rc_unshifted * g_rc
-        P_corrected = P_virial + ΔP_imp
-        return (P_virial, P_corrected)
+        return (P_virial, P_virial + impulsive_pressure(ρ, p.rc, p.u_rc, compute_g_rc(st, p)))
     else
         return (P_virial, P_virial)
     end

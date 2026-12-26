@@ -209,8 +209,6 @@ function init_fcc(; N::Int=864, ρ::Float64=0.8, T::Float64=1.0, rc::Float64=2.5
         throw(ArgumentError("lj_model must be :truncated or :shifted, got :$lj_model"))
     end
     
-    # Note: shifted LJ can use impulsive correction because the force is still discontinuous at rc
-    # even though the potential is continuous. The correction accounts for this discontinuity.
     if N % 4 != 0
         throw(ArgumentError("N must be divisible by 4 for FCC lattice, got N=$N"))
     end
@@ -786,14 +784,13 @@ function volume_trial!(st::LJState, p::LJParams; max_dlnV::Float64=0.01, Pext::F
     U_new = total_energy(st, p)
     
     # Metropolis acceptance criterion for NPT:
-    # Standard formula: acc = exp[-β(ΔU + Pext*(V' - V)) + N*ln(V'/V)]
-    # Note: Jacobian term +N*ln(V'/V) comes from coordinate scaling: r' = r*(V'/V)^(1/3)
-    # For expansion (V'>V), ln(V'/V)>0, so +N*ln(V'/V)>0 (favors expansion, correct for ideal gas)
-    # This ensures detailed balance with the Boltzmann factor
+    # acc = exp[-β(ΔU + Pext*(V' - V)) + (N+1)*ln(V'/V)]
+    # N from scaling the coordinates (V^N) plus 1 because the trial is uniform in ln V, not V
+    # (dV = V dlnV); Frenkel & Smit, Sec. 5.4.
     ΔU = U_new - U_old
     ΔV = V_new - V_old
     β = p.β
-    log_acc = -β * (ΔU + Pext * ΔV) + N * (lnV_new - lnV_old)
+    log_acc = -β * (ΔU + Pext * ΔV) + (N + 1) * (lnV_new - lnV_old)
     
     accepted = false
     if log_acc >= 0.0 || rand(st.rng) < exp(log_acc)

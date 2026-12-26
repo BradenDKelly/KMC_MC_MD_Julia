@@ -473,10 +473,10 @@ function compare_nvt(; N::Int=500,
     else
         println("  ✓ Impulsive corrections are disabled (correct for cut-and-shifted LJ)")
     end
-    # Reporting-only impulsive correction value (not applied to energy or pressure unless enabled)
+    # Reporting only: the impulsive term a truncated (unshifted) potential would need; none is due for shifted LJ
     ρ_inst = N / (st_mc.L * st_mc.L * st_mc.L)
     g_rc = compute_g_rc(st_mc, p_mc)
-    ΔP_imp = -(2.0 * π / 3.0) * ρ_inst * ρ_inst * p_mc.rc * p_mc.rc * p_mc.rc * p_mc.u_rc * g_rc
+    ΔP_imp = impulsive_pressure(ρ_inst, p_mc.rc, p_mc.u_rc, g_rc)
     println("  g(rc) = ", g_rc)
     println("  ΔP_imp = ", ΔP_imp)
     

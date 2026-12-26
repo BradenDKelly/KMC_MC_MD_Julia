@@ -452,12 +452,14 @@ function volume_trial_md!(st::MDState, p::LJParams, T::Float64, Pext::Float64, m
     U_new = _md_total_energy(st, p)
     
     # Metropolis acceptance criterion for NPT:
-    # acc = exp[-β(ΔU + Pext*(V' - V)) + N*ln(V'/V)]
+    # acc = exp[-β(ΔU + Pext*(V' - V)) + (N+1)*ln(V'/V)]
+    # N from scaling the coordinates (V^N) plus 1 because the trial is uniform in ln V, not V
+    # (dV = V dlnV); Frenkel & Smit, Sec. 5.4.
     # Note: For MD, we only consider potential energy change (kinetic energy scales with velocities)
     ΔU = U_new - U_old
     ΔV = V_new - V_old
     β = p.β
-    log_acc = -β * (ΔU + Pext * ΔV) + N * (lnV_new - lnV_old)
+    log_acc = -β * (ΔU + Pext * ΔV) + (N + 1) * (lnV_new - lnV_old)
     
     accepted = false
     if log_acc >= 0.0 || rand(rng) < exp(log_acc)
