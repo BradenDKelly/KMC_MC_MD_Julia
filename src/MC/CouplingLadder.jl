@@ -9,14 +9,31 @@ exp(β[H_k(x) − H_k(x∖i)])), rung hops are rejection-free events:
                            landing energy is a sample of the λ = 0 ensemble (jump-chain identity)
     2 → 1 (decoupling):    w = ν exp(½(η_1 − η_2)) exp(βλ_2 u_s)
 
+Optional λ = 0 hub (`jump=true`, JOURNAL entry 56): direct jumps between rung 1 and every rung m ≥ 3,
+
+    m → 1:  w = a exp(½(η_1 − η_m)) exp(βλ_m u_s)        1 → m:  w = a exp(½(η_m − η_1)), pose (and conformer) uniform
+
+(the 1 ↔ 2 hops above are the m = 2 case; `jump_max` < K limits the hub to rungs 3…jump_max, both directions), and NO same-rung relocation of the fractional molecule at rungs ≥ 3
+(c_m = 0). A uniform relocation of a large solute at an intermediate rung lands on solvent ~10⁵ times before it lands
+well (ethanol in SPC/E), and every such bounce is an event; here the molecule leaves any rung for λ = 0 in one event,
+and a bad landing at rung m leaves again at once (its jump rate carries exp(βλ_m u_s)), so a failed recoupling costs
+two events. Detailed balance: e^{−βλ_m u_s + η_m}·w(m→1) = e^{η_1}·w(1→m) = a e^{½(η_1+η_m)}; removing a move type
+keeps the rest exact, ergodicity comes through the hub (and the MC kernel's local moves if on).
 At rung 1 the molecule is absent (m_s = 0, pose integrated out: weight V e^{−βU_rest + η_1}). Stock eKMC is the
 ladder {0, 1} with zero sojourn at λ = 0 (DESIGN §10.4). u_s is the BARE (unscaled, capped) energy of s with the rest.
 The fractional-molecule idea is CFCMC (Shi & Maginn, J. Chem. Theory Comput. 3 (2007) 1451); the weights η are
 learned by Wang–Landau (Phys. Rev. Lett. 86 (2001) 2050) on the rung visits and then frozen, so the production
-run is a fixed Markov process with exact time weights.
+run is a fixed Markov process with exact time weights. Optional `wl_1t=true`: the 1/t Wang–Landau of Belardinelli &
+Pereyra (Phys. Rev. E 75 (2007) 046701; J. Chem. Phys. 127 (2007) 184105) instead: f halves on flatness until
+f ≤ 1/t, then f = 1/t for the rest of the run (no flatness check, no freeze), with t = ν·T_WL/K the number of
+visit-equivalents per rung (T_WL = kMC time since the start of Wang–Landau). Production starts at the switch
+to 1/t (forced when the `wl_events` budget is spent first) while η keeps adapting; MBAR is
+η-independent, and the occupancy estimator integrates the η in force at every event (below).
 
 Estimators of βμ_ex = −ln(Z_K / Z_1) (Z_1 = V Z_rest):
   occupancy  βμ_ex = (η_K − η_1) − ln(t_K / t_1)             (t_k = kMC time at rung k, production)
+             with wl_1t: e^{−βμ_ex} = ∫ 1_K e^{−η_K(t)} dt / ∫ 1_1 e^{−η_1(t)} dt (η in force at each event; exact
+             for constant η, and as η converges under the 1/t schedule)
   MBAR       over the rung histograms of βu_s (Shirts & Chodera, J. Chem. Phys. 129 (2008) 124105), reduced
              potentials u_k = βλ_k u_s; rung-1 samples are the recoupling landings (counts), rungs ≥ 2 the
              time-weighted histograms with Kish effective sample sizes.
@@ -55,11 +72,39 @@ mutable struct CouplingLadder
     n_recouple::Int
     n_decouple::Int
     csol::Vector{Float64}                      # per-rung rate scale of the fractional molecule (exact: constant at fixed k)
+    # production-time re-flattening (JOURNAL entry 45): at every block boundary η_k ← η_k − damp·ln(t_k/t̄) from the previous
+    # block; the η in force during each block is stored, and the occupancy estimator combines blocks with their own η
+    adapt_blocks::Bool
+    adapt_damp::Float64
+    η_blocks::Vector{Vector{Float64}}
+    # λ = 0 hub (JOURNAL entry 56): direct jumps 1 ↔ m (m ≥ 3) with attempt frequency jump_ν; c_m = 0 for m ≥ 3
+    jump::Bool
+    jump_ν::Float64
+    n_jump::Vector{Int}                        # production hub jumps per arrival rung
+    jump_max::Int                              # hub jumps connect rung 1 with rungs 3…jump_max only (default K)
+    # residence diagnostics (DESIGN §11.1 D0, production): longest uninterrupted stay per rung, and longest stay per rung
+    # without any move of the fractional molecule (pose residence; closed by ladder_pose_moved! and by rung changes)
+    res_k::Int
+    res_t::Float64
+    res_max::Vector{Float64}
+    pres_t::Float64
+    pres_max::Vector{Float64}
+    # 1/t Wang–Landau (Belardinelli & Pereyra 2007): adaptation continues through production
+    wl_1t::Bool
+    wl_T::Float64                              # kMC time since the start of Wang–Landau
+    wl_phase1t::Bool                           # f = K/(ν·wl_T) from here on
+    occ_w::Vector{Vector{Float64}}             # per block, per rung: Σ Δt e^{−η_k} with the η in force (wl_1t occupancy)
+    # identity relabelling at the coupled rung (CFCMC, Shi & Maginn 2007): rate relabel_ν, target uniform in relabel_pool
+    relabel_ν::Float64
+    relabel_pool::Vector{Int}                  # the whole molecules of the fractional molecule's species (set by the run)
+    n_relabel::Int
 end
 function CouplingLadder(solute::Int, λ::Vector{Float64}, block_events::Int; η::Union{Nothing,Vector{Float64}}=nothing,
                         ν::Float64, wl_events::Int=0, wl_f0::Float64=1.0, wl_fmin::Float64=1e-3, wl_flat::Float64=0.8,
                         βu_min::Float64=-150.0, βu_max::Float64=1050.0, dβu::Float64=0.1,
-                        csol::Union{Nothing,Vector{Float64}}=nothing)
+                        csol::Union{Nothing,Vector{Float64}}=nothing, adapt_blocks::Bool=false, adapt_damp::Float64=1.0,
+                        jump::Bool=false, jump_ν::Float64=ν, jump_max::Int=length(λ), wl_1t::Bool=false,
+                        relabel_ν::Float64=0.0)
     K = length(λ)
     K >= 2 || error("CouplingLadder: at least two rungs")
     (λ[1] == 0.0 && λ[end] == 1.0 && issorted(λ) && allunique(λ)) || error("CouplingLadder: λ must increase from 0 to 1")
@@ -67,10 +112,20 @@ function CouplingLadder(solute::Int, λ::Vector{Float64}, block_events::Int; η:
     ηv = η === nothing ? zeros(K) : copy(η)
     length(ηv) == K || error("CouplingLadder: η needs one weight per rung")
     nb = ceil(Int, (βu_max - βu_min) / dβu)
+    3 <= jump_max <= K || error("CouplingLadder: jump_max must be in 3…K")
+    (wl_1t && adapt_blocks) && error("CouplingLadder: wl_1t and adapt_blocks are alternative adaptation schemes")
+    relabel_ν >= 0 || error("CouplingLadder: relabel_ν must be ≥ 0")
     CouplingLadder(solute, copy(λ), ηv, K, ν, wl_events > 0 ? wl_f0 : 0.0, wl_fmin, wl_flat, zeros(K), wl_events,
                    0, wl_events > 0 ? 0 : -1, block_events, 0, βu_min, dβu, nb,
                    Vector{Float64}[], Vector{Float64}[], Vector{Vector{Float64}}[], zeros(Int, K), 0, 0,
-                   csol === nothing ? ones(K) : copy(csol))
+                   _hub_csol(csol === nothing ? ones(K) : copy(csol), jump), adapt_blocks, adapt_damp, Vector{Float64}[],
+                   jump, jump_ν, zeros(Int, K), jump_max, 0, 0.0, zeros(K), 0.0, zeros(K),
+                   wl_1t && wl_events > 0, 0.0, false, Vector{Float64}[], relabel_ν, Int[], 0)
+end
+# with the λ = 0 hub the fractional molecule is not relocated at rungs ≥ 3 (it moves through rung 1)
+function _hub_csol(c::Vector{Float64}, jump::Bool)
+    jump && (c[3:end] .= 0.0)
+    return c
 end
 
 """
@@ -88,12 +143,35 @@ solute_rate_scale(λ::Vector{Float64}, ν::Float64, βμ_guess::Float64; frac::F
 nrungs(L::CouplingLadder) = length(L.λ)
 coupled(L::CouplingLadder) = L.k == nrungs(L)
 adapting(L::CouplingLadder) = L.wl_f > 0.0
+"Production accumulates: η frozen, or (1/t Wang–Landau) on the 1/t schedule while η keeps adapting."
+ladder_production(L::CouplingLadder) = !adapting(L) || (L.wl_1t && L.wl_phase1t)
+"""
+Rate of the identity relabelling at the coupled rung: the fractional molecule s becomes whole and a whole molecule j of
+the same species, drawn uniformly from the other members of `relabel_pool`, becomes the fractional one (CFCMC: Shi &
+Maginn, J. Chem. Theory Comput. 3 (2007) 1451). At λ_K = 1 the two labellings are the same configuration with the same
+energy and the same η_K, and the rate ν/(n − 1) per target is the same in both directions, so detailed balance holds
+with no energy evaluation. Purpose: the coupled end samples the environments of all n molecules of the species instead
+of one molecule's slowly decorrelating environment (JOURNAL 2026-10-25, the coupled-end gap in dense mixtures).
+"""
+relabel_rate(L::CouplingLadder) = (L.relabel_ν > 0.0 && coupled(L) && length(L.relabel_pool) > 1) ? L.relabel_ν : 0.0
 _lbin(L::CouplingLadder, βu::Float64) = clamp(floor(Int, (βu - L.βu_min) / L.dβu) + 1, 1, L.nbins)
 _lblock(L::CouplingLadder) = (L.n_ev - 1) ÷ L.block_events + 1
 function _ensure_lblock!(L::CouplingLadder, b::Int)
     K = nrungs(L)
     while length(L.t_rung) < b
-        push!(L.t_rung, zeros(K)); push!(L.t2_rung, zeros(K)); push!(L.hist, [zeros(L.nbins) for _ in 1:K])
+        if L.adapt_blocks && !isempty(L.t_rung)
+            # re-flatten from the block just completed: η_k ← η_k − damp·ln(t_k/t̄), unvisited rungs get +damp·ln K, step clamped to ±3
+            t = L.t_rung[end]; tbar = sum(t) / K
+            if tbar > 0
+                for k in 1:K
+                    δ = t[k] > 0 ? -L.adapt_damp * log(t[k] / tbar) : L.adapt_damp * log(K)
+                    L.η[k] += clamp(δ, -3.0, 3.0)
+                end
+                L.η .-= L.η[end]
+            end
+        end
+        push!(L.t_rung, zeros(K)); push!(L.t2_rung, zeros(K)); push!(L.hist, [zeros(L.nbins) for _ in 1:K]); push!(L.occ_w, zeros(K))
+        push!(L.η_blocks, copy(L.η))                       # η in force during this block
     end
 end
 nblocks(L::CouplingLadder) = length(L.t_rung)
@@ -114,6 +192,36 @@ function hop_rates(L::CouplingLadder, β::Float64, u_s::Float64)
 end
 
 """
+    hub_rate(L, β, u_s) -> total rate of the λ = 0 hub jumps from the current rung (0 without the hub, and at rung 2)
+
+Rung m ≥ 3: a e^{½(η_1 − η_m) + βλ_m u_s} to rung 1. Rung 1: Σ_{m≥3} a e^{½(η_m − η_1)}; `hub_target` draws m.
+"""
+function hub_rate(L::CouplingLadder, β::Float64, u_s::Float64)
+    L.jump || return 0.0
+    k = L.k; K = nrungs(L)
+    if k == 1
+        w = 0.0
+        for m in 3:L.jump_max
+            w += L.jump_ν * exp(min(0.5 * (L.η[m] - L.η[1]), MOBILITY_LOG_MAX))
+        end
+        return w
+    elseif 3 <= k <= L.jump_max
+        return L.jump_ν * exp(min(0.5 * (L.η[1] - L.η[k]) + β * L.λ[k] * u_s, MOBILITY_LOG_MAX))
+    end
+    return 0.0
+end
+"Target rung of a hub jump from rung 1, drawn ∝ e^{½(η_m − η_1)}, 3 ≤ m ≤ jump_max."
+function hub_target(L::CouplingLadder, rng)
+    w = [exp(min(0.5 * (L.η[m] - L.η[1]), MOBILITY_LOG_MAX)) for m in 3:L.jump_max]
+    ξ = rand(rng) * sum(w)
+    for (i, x) in enumerate(w)
+        ξ < x && return i + 2
+        ξ -= x
+    end
+    return L.jump_max
+end
+
+"""
     wl_update!(L, ev, dt, k)
 
 Wang–Landau in continuous time: the rung k occupied during the residence time dt is penalised by f·ν·dt (a relaxed
@@ -124,6 +232,7 @@ min_k t_k ≥ wl_flat · mean_k t_k; η is frozen (and shifted to η_K = 0) when
 """
 function wl_update!(L::CouplingLadder, ev::Int, dt::Float64, k::Int)
     adapting(L) || return nothing
+    L.wl_1t && return _wl_update_1t!(L, ev, dt, k)
     L.η[k] -= L.wl_f * L.ν * dt
     L.wl_hist[k] += dt
     L.wl_events_left -= 1
@@ -143,13 +252,65 @@ function wl_update!(L::CouplingLadder, ev::Int, dt::Float64, k::Int)
     return nothing
 end
 
+"""
+1/t Wang–Landau (Belardinelli & Pereyra, Phys. Rev. E 75 (2007) 046701) in the continuous-time form of `wl_update!`:
+η_k −= f·ν·dt; the usual halving on time-flatness (checked every 1000 events) until a halving gives f ≤ 1/t
+(t = ν·T_WL/K); from then on f = 1/t at every event, with no flatness check and no freeze. When the `wl_events`
+budget is spent before the switch, f = 1/t from there. Production starts at the switch (`ev_frozen`). η is shifted to η_K = 0 after every update (hop rates and both estimators
+depend on differences only), which keeps e^{−η} finite in the occupancy integral.
+"""
+function _wl_update_1t!(L::CouplingLadder, ev::Int, dt::Float64, k::Int)
+    K = nrungs(L)
+    L.η[k] -= L.wl_f * L.ν * dt
+    L.wl_T += dt
+    L.wl_events_left -= 1
+    f1t = K / (L.ν * L.wl_T)
+    if L.wl_phase1t
+        L.wl_f = f1t
+    else
+        sw = false
+        L.wl_hist[k] += dt
+        if ev % 1000 == 0
+            tt = sum(L.wl_hist)
+            if tt > 0 && minimum(L.wl_hist) >= L.wl_flat * tt / K
+                L.wl_f *= 0.5; L.wl_stages += 1; fill!(L.wl_hist, 0.0)
+                sw = L.wl_f <= f1t                                         # the switch is tested after each halving
+            end
+        end
+        sw |= L.wl_events_left <= 0                                        # budget spent before the switch
+        sw && (L.wl_phase1t = true; L.wl_f = f1t; L.ev_frozen = ev)        # production starts here (η keeps adapting)
+    end
+    L.η .-= L.η[end]
+    return nothing
+end
+
 "Production: residence time dt at the current rung with bare solute energy βu_s (rungs ≥ 2)."
 function ladder_time!(L::CouplingLadder, βu_s::Float64, dt::Float64)
     L.n_ev += 1
     b = _lblock(L); _ensure_lblock!(L, b)
     k = L.k
+    if k != L.res_k                                     # a new residence: close the previous one
+        _close_residence!(L)
+        L.res_k = k
+    end
+    L.res_t += dt; L.pres_t += dt
     L.t_rung[b][k] += dt; L.t2_rung[b][k] += dt * dt
+    L.wl_1t && (L.occ_w[b][k] += dt * exp(-L.η[k]))
     k > 1 && (L.hist[b][k][_lbin(L, βu_s)] += dt)
+    return nothing
+end
+function _close_residence!(L::CouplingLadder)
+    if L.res_k > 0
+        L.res_max[L.res_k] = max(L.res_max[L.res_k], L.res_t)
+        L.pres_max[L.res_k] = max(L.pres_max[L.res_k], L.pres_t)
+    end
+    L.res_t = 0.0; L.pres_t = 0.0
+    return nothing
+end
+"Production: the fractional molecule has moved without a rung change (closes the pose residence)."
+function ladder_pose_moved!(L::CouplingLadder)
+    L.res_k > 0 && (L.pres_max[L.res_k] = max(L.pres_max[L.res_k], L.pres_t))
+    L.pres_t = 0.0
     return nothing
 end
 "Production: a recoupling landing with bare solute energy βu_s′ (a λ = 0 sample)."
@@ -160,15 +321,26 @@ function ladder_landing!(L::CouplingLadder, βu_s::Float64)
     return nothing
 end
 
+# occupancy estimator with the η in force in each block: t_K^b e^{−η_K^b} / (t_1^b e^{−η_1^b}) = Z_K/Z_1 for every block, so
+# e^{−βμ} = Σ_b t_K^b e^{−η_K^b} / Σ_b t_1^b e^{−η_1^b} (reduces to (η_K − η_1) − ln(t_K/t_1) for constant η)
 function _occupancy_solve(L::CouplingLadder, skip::Int)
     K = nrungs(L)
-    t1 = 0.0; tK = 0.0
+    s1 = 0.0; sK = 0.0
+    if L.wl_1t                                          # η in force at every event (∫ 1_k e^{−η_k(t)} dt)
+        for b in 1:nblocks(L)
+            b == skip && continue
+            s1 += L.occ_w[b][1]; sK += L.occ_w[b][K]
+        end
+        (s1 > 0 && sK > 0) || return NaN
+        return -log(sK / s1)
+    end
     for b in 1:nblocks(L)
         b == skip && continue
-        t1 += L.t_rung[b][1]; tK += L.t_rung[b][K]
+        η = b <= length(L.η_blocks) ? L.η_blocks[b] : L.η
+        s1 += L.t_rung[b][1] * exp(-η[1]); sK += L.t_rung[b][K] * exp(-η[K])
     end
-    (t1 > 0 && tK > 0) || return NaN
-    return (L.η[K] - L.η[1]) - log(tK / t1)
+    (s1 > 0 && sK > 0) || return NaN
+    return -log(sK / s1)
 end
 function _jackknife(f, L::CouplingLadder, T::Float64)
     n = nblocks(L)
@@ -285,6 +457,15 @@ function ladder_summary(L::CouplingLadder)
     t = zeros(K)
     for b in 1:nblocks(L); t .+= L.t_rung[b]; end
     land = sum(sum(L.hist[b][1]) for b in 1:nblocks(L); init=0.0)
-    return (t_rung=t, frac_rung=t ./ max(sum(t), eps()), n_hop=copy(L.n_hop), n_recouple=L.n_recouple, n_decouple=L.n_decouple,
-            landings=land, η=copy(L.η), wl_stages=L.wl_stages, ev_frozen=L.ev_frozen, wl_f=L.wl_f)
+    # D0: longest residence (rung; pose) per rung as a fraction of that rung's production time, the open one included
+    rmax = copy(L.res_max); pmax = copy(L.pres_max)
+    if L.res_k > 0
+        rmax[L.res_k] = max(rmax[L.res_k], L.res_t); pmax[L.res_k] = max(pmax[L.res_k], L.pres_t)
+    end
+    res_frac = [t[k] > 0 ? rmax[k] / t[k] : NaN for k in 1:K]
+    pose_frac = [t[k] > 0 ? pmax[k] / t[k] : NaN for k in 1:K]
+    return (t_rung=t, frac_rung=t ./ max(sum(t), eps()), n_hop=copy(L.n_hop), n_jump=copy(L.n_jump), n_recouple=L.n_recouple, n_decouple=L.n_decouple,
+            landings=land, η=copy(L.η), wl_stages=L.wl_stages, ev_frozen=L.ev_frozen, wl_f=L.wl_f,
+            adapt_blocks=L.adapt_blocks, wl_1t=L.wl_1t, wl_phase1t=L.wl_phase1t, n_relabel=L.n_relabel, η_first=isempty(L.η_blocks) ? copy(L.η) : copy(L.η_blocks[1]),
+            res_frac=res_frac, pose_frac=pose_frac)
 end

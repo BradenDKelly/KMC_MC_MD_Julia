@@ -124,8 +124,9 @@ function SiteForceField(σ_types::Vector{Float64}, ϵ_types::Vector{Float64}; rc
                         use_lrc::Bool=true, cap_overlaps::Bool=true, shift_lj::Bool=false,
                         cutoff::Symbol=:site, cap_factor::Float64=Float64(OVERLAP_U_REDUCED),
                         mixing::Symbol=:lorentz_berthelot, epsilon_rf::Float64=Inf, epsilon_r::Float64=1.0)
-    coulomb in (:none, :wolf, :rf) || error("SiteForceField: coulomb must be :none, :wolf or :rf")
+    coulomb in (:none, :wolf, :rf, :ewald) || error("SiteForceField: coulomb must be :none, :wolf, :rf or :ewald")
     cutoff in (:site, :molecule) || error("SiteForceField: cutoff must be :site or :molecule")
+    coulomb === :ewald && cutoff !== :site && error("SiteForceField: :ewald needs the site cut-off (real-space erfc sum)")
     mixing in (:lorentz_berthelot, :geometric) ||
         error("SiteForceField: mixing must be :lorentz_berthelot or :geometric")
     σ_mix, ϵ_mix = _compute_mixing_tables(σ_types, ϵ_types)
@@ -208,6 +209,9 @@ mutable struct RigidSystem
     rng::Xoshiro
     body::Vector{Matrix{Float64}}   # flexible molecules: current COM-centred conformation in the body frame (3 × n); rigid: 3 × 0
     ext::Vector{Float64}            # per-molecule extent (template extent for rigid molecules, current conformation for flexible)
+    recip::Union{Nothing,EwaldRecip,PMERecip}   # reciprocal space (coulomb = :ewald): `attach_ewald!` (k-vectors) or `attach_pme!` (SPME mesh); nothing otherwise
+    cells::Union{Nothing,MolCells,SiteCells}   # cell list for the real-space rows (`attach_cells!`); nothing = all pairs
+    dev::Any                        # device pair rows (`attach_device_pairs!`, DevicePairs.jl): (D = DevicePairs, ff); nothing = host
 end
 
 function RigidSystem(templates::Vector{RigidTemplate}, tmpl::Vector{Int}, L::Float64, β::Float64,
@@ -222,7 +226,7 @@ function RigidSystem(templates::Vector{RigidTemplate}, tmpl::Vector{Int}, L::Flo
     body = [isflexible(templates[tmpl[i]]) ? copy(templates[tmpl[i]].sites_body) : zeros(3, 0) for i in 1:n_mol]
     ext = [templates[tmpl[i]].extent for i in 1:n_mol]
     sys = RigidSystem(n_mol, L, β, templates, copy(tmpl), zeros(3, n_mol), zeros(4, n_mol),
-                      zeros(3, n), site_start, n, rng, body, ext)
+                      zeros(3, n), site_start, n, rng, body, ext, nothing, nothing, nothing)
     for i in 1:n_mol
         sys.quat[1, i] = 1.0
         update_site_offsets!(sys, i)
@@ -314,12 +318,16 @@ Intramolecular energy of a flexible molecule with site coordinates X (3 × n, an
 [pairs]), plus, for `coulomb = :rf`, GROMACS's reaction-field correction of every excluded pair
 (`rf_excluded_u`, conformation-dependent; −ke k_rf |μ|² for a neutral molecule) and the reaction-field pair
 term for the non-excluded intramolecular pairs — so the Hamiltonian stays identical to a GROMACS
-reaction-field run of the flexible topology. `:wolf` is not defined for flexible molecules.
+reaction-field run of the flexible topology. For `coulomb = :wolf` (JOURNAL 121) the Wolf self term and the exclusion
+correction −Σ_{all intramolecular pairs}(ke q q/r − u_Wolf(r)) of `wolf_intra_energy` are evaluated at the current
+conformation (`wolf_molecule_energy`): the Wolf self term follows from neutrality over all charges (Wolf et al. 1999,
+Eqs. 5.9–5.13), so every intramolecular pair's smooth remainder is removed, exactly as Ewald's image term e_m runs over all
+pairs (EwaldRecip `recip_corr`); with the bare 1/r of the 1-4 (× fudge_qq) and non-excluded pairs above, an excluded pair
+carries the correction only and a non-excluded pair nets the damped shifted u_Wolf(r) of an intermolecular pair.
 """
 function flex_intra_energy(t::RigidTemplate, ff::SiteForceField, X::AbstractMatrix{Float64})::Float64
     bt = t.bonded
     bt === nothing && return 0.0
-    ff.coulomb === :wolf && error("flex_intra_energy: Wolf electrostatics are not defined for flexible molecules (use :rf or :none)")
     eb, ea, ed = bonded_energy(bt, X)
     E = eb + ea + ed
     @inbounds for (a, b) in bt.pairs14
@@ -350,6 +358,28 @@ function flex_intra_energy(t::RigidTemplate, ff::SiteForceField, X::AbstractMatr
             E += rf_excluded_u(_dist(X, a, b), t.site_q[a], t.site_q[b], ff.rf)
         end
         E += rf_self_energy(t.site_q, ff.rf)
+    elseif ff.coulomb === :wolf
+        E += wolf_molecule_energy(t.site_q, X, ff.wolf)
+    end
+    return E
+end
+
+"""
+    wolf_molecule_energy(q, X, wp) -> E
+
+Wolf self term plus the intramolecular exclusion correction of one molecule with site coordinates X (3 × n):
+−ke [erfc(α rc)/(2 rc) + α/√π] Σ q² − Σ_{a<b} (ke q_a q_b / r_ab − u_Wolf(r_ab)) (`wolf_self_energy`, `wolf_intra_energy`).
+A constant for a rigid molecule (`coulomb_molecule_constant`); part of `flex_intra_energy` for a flexible one.
+"""
+function wolf_molecule_energy(q::AbstractVector{Float64}, X::AbstractMatrix{Float64}, wp::WolfParams)::Float64
+    E = 0.0
+    @inbounds for a in eachindex(q)
+        E -= wp.ke * (erfc(wp.α * wp.rc) / (2 * wp.rc) + wp.α / SQRT_PI) * q[a]^2
+        for b in a+1:length(q)
+            (q[a] == 0.0 || q[b] == 0.0) && continue
+            r = _dist(X, a, b)
+            E -= wp.ke * q[a] * q[b] / r - wolf_pair_u(r, q[a], q[b], wp)
+        end
     end
     return E
 end
@@ -365,6 +395,60 @@ function total_intra_energy(sys::RigidSystem, ff::SiteForceField)::Float64
         E += intra_energy_molecule(sys, ff, i)
     end
     return E
+end
+
+"""
+    rotatable_bonds(t::RigidTemplate) -> Vector{Tuple{Int,Int,Vector{Int}}}
+
+Bonds (a, b) of a flexible template that are not in a ring and have at least one more atom on each side; for each,
+the atoms that a torsion move rotates (the smaller side, without its axis atom). Rotating that fragment about the
+a–b axis by φ is volume-preserving in Cartesian coordinates (an orthogonal map of the moved atoms; the axis atoms do
+not move) and its inverse is the rotation by −φ, so a symmetric φ density gives a symmetric proposal (JOURNAL 79–80).
+"""
+function rotatable_bonds(t::RigidTemplate)
+    bt = t.bonded
+    bt === nothing && return Tuple{Int,Int,Vector{Int}}[]
+    n = t.n_sites
+    adj = [Int[] for _ in 1:n]
+    for b in bt.bonds
+        push!(adj[b.i], b.j); push!(adj[b.j], b.i)
+    end
+    out = Tuple{Int,Int,Vector{Int}}[]
+    for b in bt.bonds
+        a, c = b.i, b.j
+        # side of c without crossing a–c
+        seen = falses(n); seen[c] = true; stack = [c]; ring = false
+        while !isempty(stack)
+            x = pop!(stack)
+            for y in adj[x]
+                (x == c && y == a) && continue
+                y == a && (ring = true; continue)
+                seen[y] || (seen[y] = true; push!(stack, y))
+            end
+        end
+        ring && continue
+        side_c = findall(seen); side_a = setdiff(1:n, side_c)
+        (length(side_c) >= 2 && length(side_a) >= 2) || continue
+        mov = length(side_c) <= length(side_a) ? setdiff(side_c, [c]) : setdiff(side_a, [a])
+        push!(out, (a, c, mov))
+    end
+    return out
+end
+
+"Rotate the sites `mov` of X (3 × n, any frame) by φ about the axis through sites a and b (Rodrigues)."
+function rotate_fragment!(X::AbstractMatrix{Float64}, a::Int, b::Int, mov::Vector{Int}, φ::Float64)
+    ux = X[1, b] - X[1, a]; uy = X[2, b] - X[2, a]; uz = X[3, b] - X[3, a]
+    nu = sqrt(ux^2 + uy^2 + uz^2); ux /= nu; uy /= nu; uz /= nu
+    cφ = cos(φ); sφ = sin(φ)
+    @inbounds for m in mov
+        vx = X[1, m] - X[1, a]; vy = X[2, m] - X[2, a]; vz = X[3, m] - X[3, a]
+        d = ux * vx + uy * vy + uz * vz
+        cx = uy * vz - uz * vy; cy = uz * vx - ux * vz; cz = ux * vy - uy * vx
+        X[1, m] = X[1, a] + vx * cφ + cx * sφ + ux * d * (1 - cφ)
+        X[2, m] = X[2, a] + vy * cφ + cy * sφ + uy * d * (1 - cφ)
+        X[3, m] = X[3, a] + vz * cφ + cz * sφ + uz * d * (1 - cφ)
+    end
+    return X
 end
 
 """
@@ -386,17 +470,24 @@ struct ConformerReservoir
 end
 
 """
-    build_reservoir(templates, template_idx, ff, β, rng; M=10_000, burnin_sweeps=2_000, stride_sweeps=20, δ=0.03)
+    build_reservoir(templates, template_idx, ff, β, rng; M=10_000, burnin_sweeps=2_000, stride_sweeps=20, δ=0.03,
+                    torsion=has_rotatable_bonds, φmax=π)
 
 Vacuum Metropolis MC on one molecule of `template_idx`: a sweep = one displacement attempt per site
 (uniform in a cube of half-side δ, reduced units). `M` conformations are stored every `stride_sweeps`
-sweeps after `burnin_sweeps`.
+sweeps after `burnin_sweeps`. `torsion=true` adds, per sweep, one rigid-fragment torsion attempt per rotatable bond
+(random bond, φ uniform in [−φmax, φmax], `rotatable_bonds`): single-site steps of δ do not cross heavy-atom torsion
+barriers (1-propanol C–C–C–O: 0 flips in 4e5 sweeps, JOURNAL 79). The default is on for any template with a rotatable
+bond: with `torsion=false` the pool of liquid-ethanol drivers was not Boltzmann over the torsions (C–C dihedral fraction
+|φ| < 120° 0.38 vs 1.00 for two seeds; 0.67 with torsions), which biases every relocation (JOURNAL 2026-10-20).
 """
 function build_reservoir(templates::Vector{RigidTemplate}, template_idx::Int, ff::SiteForceField, β::Float64,
                          rng::AbstractRNG; M::Int=10_000, burnin_sweeps::Int=2_000, stride_sweeps::Int=20,
-                         δ::Float64=0.03)
+                         δ::Float64=0.03, torsion::Bool=!isempty(rotatable_bonds(templates[template_idx])),
+                         φmax::Float64=Float64(π))
     t = templates[template_idx]
     isflexible(t) || error("build_reservoir: template $(t.name) is rigid")
+    rb = torsion ? rotatable_bonds(t) : Tuple{Int,Int,Vector{Int}}[]
     X = copy(t.sites_body)
     U = flex_intra_energy(t, ff, X)
     confs = Matrix{Float64}[]; Us = Float64[]
@@ -416,12 +507,134 @@ function build_reservoir(templates::Vector{RigidTemplate}, template_idx::Int, ff
                 X[1, k] = o1; X[2, k] = o2; X[3, k] = o3
             end
         end
+        for _ in 1:length(rb)                                  # torsion moves (torsion = true)
+            (a, b, mov) = rb[rand(rng, 1:length(rb))]
+            Xo = X[:, mov]
+            rotate_fragment!(X, a, b, mov, (2rand(rng) - 1) * φmax)
+            Un = flex_intra_energy(t, ff, X)
+            att += 1
+            if Un <= U || rand(rng) < exp(-β * (Un - U))
+                U = Un; acc += 1
+            else
+                X[:, mov] .= Xo
+            end
+        end
         if sweep > burnin_sweeps && (sweep - burnin_sweeps) % stride_sweeps == 0
             c = X * m ./ mtot
             push!(confs, X .- c); push!(Us, U)
         end
     end
     return ConformerReservoir(template_idx, confs, Us, acc / att)
+end
+
+"""
+    build_reservoir_ekmc(templates, template_idx, ff, β, rng; M=10_000, burnin_sweeps=2_000, stride_sweeps=20, δ=0.03,
+                         ν=1.0, νD=1.0, torsion=has_rotatable_bonds, φmax=π)
+
+Vacuum conformer reservoir by rejection-free continuous-time sampling (DESIGN §11.3 E3; no Metropolis step). The
+molecule carries one candidate displacement per site (d_n uniform in a cube of half-side δ, the L-move construction of
+`LocalMoves` applied to single sites): event n moves site n by d_n and stores −d_n in the slot, at rate
+ν exp(−½β[U_intra(x + d_n) − U_intra(x)]) (detailed balance on the space augmented by the slots); a refresh event of
+rate νD redraws all slots. Conformers are recorded at equally spaced kMC times τ (time sampling of a continuous-time
+chain gives draws from its stationary density e^{−βU_intra}); τ = stride_sweeps · n_sites · ⟨Δt⟩ of the burn-in
+(`burnin_sweeps` · n_sites events), i.e. the spacing of the Metropolis reservoir measured in events. `acceptance` of the
+result holds the fraction of events that were moves (not refreshes).
+`torsion=true` adds one slot per rotatable bond (`rotatable_bonds`): rotate the fragment by Φ_j (uniform in [−φmax, φmax]),
+store −Φ_j, rate ν exp(−½β ΔU_intra); the refresh redraws them too (JOURNAL 79–80: single-site slots alone do not cross
+heavy-atom torsion barriers).
+"""
+function build_reservoir_ekmc(templates::Vector{RigidTemplate}, template_idx::Int, ff::SiteForceField, β::Float64,
+                              rng::AbstractRNG; M::Int=10_000, burnin_sweeps::Int=2_000, stride_sweeps::Int=20,
+                              δ::Float64=0.03, ν::Float64=1.0, νD::Float64=1.0,
+                              torsion::Bool=!isempty(rotatable_bonds(templates[template_idx])), φmax::Float64=Float64(π))
+    t = templates[template_idx]
+    isflexible(t) || error("build_reservoir_ekmc: template $(t.name) is rigid")
+    n = t.n_sites
+    rb = torsion ? rotatable_bonds(t) : Tuple{Int,Int,Vector{Int}}[]   # one torsion slot per rotatable bond (torsion = true)
+    nt = length(rb)
+    Φ = [(2rand(rng) - 1) * φmax for _ in 1:nt]
+    Ut = zeros(nt); wt = zeros(nt)
+    X = copy(t.sites_body)
+    U = flex_intra_energy(t, ff, X)
+    D = [(2rand(rng) - 1) * δ for _ in 1:3, _ in 1:n]          # slot n: displacement of site n
+    Uc = zeros(n); w = zeros(n)
+    function cand!()                                           # candidate energies of all slots
+        for k in 1:n
+            for d in 1:3; X[d, k] += D[d, k]; end
+            Uc[k] = flex_intra_energy(t, ff, X)
+            for d in 1:3; X[d, k] -= D[d, k]; end
+        end
+        for j in 1:nt
+            (a, b, mov) = rb[j]
+            Xo = X[:, mov]
+            rotate_fragment!(X, a, b, mov, Φ[j]); Ut[j] = flex_intra_energy(t, ff, X)
+            X[:, mov] .= Xo
+        end
+    end
+    cand!()
+    m = t.site_mass; mtot = sum(m)
+    confs = Matrix{Float64}[]; Us = Float64[]
+    nmoves = 0; nev = 0
+    t_burn = 0.0; nburn = burnin_sweeps * n
+    τ = NaN; t_next = 0.0; tnow = 0.0
+    while length(confs) < M
+        W = 0.0
+        for k in 1:n
+            w[k] = ν * exp(min(-0.5 * β * (Uc[k] - U), MOBILITY_LOG_MAX)); W += w[k]
+        end
+        Wt = 0.0
+        for j in 1:nt
+            wt[j] = ν * exp(min(-0.5 * β * (Ut[j] - U), MOBILITY_LOG_MAX)); Wt += wt[j]
+        end
+        Rtot = W + Wt + νD
+        ξ0 = rand(rng); ξ0 = max(eps(Float64), min(ξ0, 1.0 - eps(Float64)))
+        dt = log(1 / ξ0) / Rtot
+        nev += 1
+        if nev <= nburn
+            t_burn += dt
+            if nev == nburn
+                τ = stride_sweeps * n * t_burn / nburn; t_next = τ; tnow = 0.0
+            end
+        else
+            # the current state occupies [tnow, tnow + dt): record it at every sampling time inside
+            while t_next < tnow + dt && length(confs) < M
+                c = X * m ./ mtot
+                push!(confs, X .- c); push!(Us, U)
+                t_next += τ
+            end
+            tnow += dt
+        end
+        ξ = rand(rng) * Rtot
+        if ξ < W
+            k = n
+            for i in 1:n
+                ξ < w[i] && (k = i; break)
+                ξ -= w[i]
+            end
+            for d in 1:3; X[d, k] += D[d, k]; D[d, k] = -D[d, k]; end
+            U = Uc[k]
+            nmoves += 1
+        elseif ξ < W + Wt
+            ξ -= W; j = nt
+            for i in 1:nt
+                ξ < wt[i] && (j = i; break)
+                ξ -= wt[i]
+            end
+            (a, b, mov) = rb[j]
+            rotate_fragment!(X, a, b, mov, Φ[j]); Φ[j] = -Φ[j]          # the slot now holds the move back
+            U = Ut[j]
+            nmoves += 1
+        else
+            for k in 1:n, d in 1:3
+                D[d, k] = (2rand(rng) - 1) * δ
+            end
+            for j in 1:nt
+                Φ[j] = (2rand(rng) - 1) * φmax
+            end
+        end
+        cand!()
+    end
+    return ConformerReservoir(template_idx, confs, Us, nmoves / nev)
 end
 
 "Uniformly drawn conformation (a reference into the reservoir — do not modify)."
@@ -533,6 +746,57 @@ end
     return d - L * round(d / L)
 end
 
+# Site cut-off with large molecules in a small box (L/2 < rc + ext_i + ext_j): a site pair's nearest image need not be the
+# image of the nearest COM, so each site separation is then wrapped on its own (GROMACS's convention; one image per site
+# pair because rc < L/2). Molecule pairs with |R_k| + ext_i + ext_j ≤ L/2 on every axis keep the COM image — the same site
+# separations, bitwise. The molecule cut-off defines the image by the COM and is never wrapped. Per-site images need
+# rc < L/2 (each site pair then has one image within rc; GROMACS refuses smaller boxes); with rc ≥ L/2 (tests that sample
+# isolated pair geometries in a tiny box) the COM image is kept: the energy of the two molecules as one isolated pair.
+@inline _pair_wraps(Rx::Float64, Ry::Float64, Rz::Float64, e::Float64, L::Float64) =
+    abs(Rx) + e > 0.5 * L || abs(Ry) + e > 0.5 * L || abs(Rz) + e > 0.5 * L
+@inline _site_images(ff, L::Float64) = ff.cutoff !== :molecule && ff.rc < 0.5 * L
+
+"""
+    _canonical_ucap(sys, ff, i, j, u_first) -> u_cap
+
+Cap energy of an overlapping molecule pair, independent of the argument order: the cap value of the FIRST overlapping
+LJ site pair in the site loop of the LOWER-index molecule (outer) against the higher one (inner). Called by
+`pair_energy` / `pair_energy_virial` / `capped_overlaps` when their loop (sites of i outer) has found an overlapping
+site pair whose cap is `u_first`; for i < j that already is the canonical pair, for i > j the loop is redone from j.
+Before this (JOURNAL 2026-10-20/21) the first pair of the caller's order was used, so u_ij ≠ u_ji whenever two
+different type pairs overlapped (ethanol: 286.35 vs 424.73) and the total energy of an overlapped state depended on
+summation order. The GPU rows (DevicePairs) and the site cell list (MolCells) apply the same rule.
+"""
+function _canonical_ucap(sys::RigidSystem, ff::SiteForceField, i::Int, j::Int, u_first::Float64)::Float64
+    i < j && return u_first
+    L = sys.L
+    @inbounds begin
+        Rx = _min_image(sys.com[1, i] - sys.com[1, j], L)
+        Ry = _min_image(sys.com[2, i] - sys.com[2, j], L)
+        Rz = _min_image(sys.com[3, i] - sys.com[3, j], L)
+    end
+    tj = sys.templates[sys.tmpl[j]]; ti = sys.templates[sys.tmpl[i]]
+    sj = sys.site_start[j]; si = sys.site_start[i]
+    wrap = _site_images(ff, L) && _pair_wraps(Rx, Ry, Rz, sys.ext[j] + sys.ext[i], L)
+    @inbounds for n in 1:tj.n_sites
+        tyn = tj.site_type[n]
+        tyn > 0 || continue
+        ox, oy, oz = sys.site_off[1, sj + n], sys.site_off[2, sj + n], sys.site_off[3, sj + n]
+        for m in 1:ti.n_sites
+            tym = ti.site_type[m]
+            tym > 0 || continue
+            dx = Rx + sys.site_off[1, si + m] - ox
+            dy = Ry + sys.site_off[2, si + m] - oy
+            dz = Rz + sys.site_off[3, si + m] - oz
+            if wrap
+                dx = _min_image(dx, L); dy = _min_image(dy, L); dz = _min_image(dz, L)
+            end
+            dx * dx + dy * dy + dz * dz < ff.rcap2_mix[tyn, tym] && return ff.ucap_mix[tyn, tym]
+        end
+    end
+    return u_first                                   # unreachable up to rounding of the minimum image
+end
+
 """
     pair_energy(sys, ff, i, j) -> u_ij
 
@@ -557,6 +821,7 @@ function pair_energy(sys::RigidSystem, ff::SiteForceField, i::Int, j::Int)::Floa
     end
     si = sys.site_start[i]; sj = sys.site_start[j]
     rc2 = ff.rc2
+    wrap = _site_images(ff, L) && _pair_wraps(Rx, Ry, Rz, sys.ext[i] + sys.ext[j], L)
     u = 0.0
     @inbounds for n in 1:ti.n_sites
         ox, oy, oz = sys.site_off[1, si + n], sys.site_off[2, si + n], sys.site_off[3, si + n]
@@ -565,12 +830,15 @@ function pair_energy(sys::RigidSystem, ff::SiteForceField, i::Int, j::Int)::Floa
             dx = Rx + sys.site_off[1, sj + m] - ox
             dy = Ry + sys.site_off[2, sj + m] - oy
             dz = Rz + sys.site_off[3, sj + m] - oz
+            if wrap
+                dx = _min_image(dx, L); dy = _min_image(dy, L); dz = _min_image(dz, L)
+            end
             r2 = dx * dx + dy * dy + dz * dz
             (molcut || r2 < rc2) || continue
             tym = tj.site_type[m]
             if tyn > 0 && tym > 0
                 if ff.cap_overlaps && r2 < ff.rcap2_mix[tyn, tym]
-                    return ff.ucap_mix[tyn, tym]
+                    return _canonical_ucap(sys, ff, i, j, ff.ucap_mix[tyn, tym])
                 end
                 σ2 = ff.σ_mix[tyn, tym]^2
                 s6 = (σ2 / r2)^3
@@ -582,11 +850,49 @@ function pair_energy(sys::RigidSystem, ff::SiteForceField, i::Int, j::Int)::Floa
                 u += molcut ? wolf_pair_u_nocut(sqrt(r2), qn, qm, ff.wolf) : wolf_pair_u(sqrt(r2), qn, qm, ff.wolf)
             elseif ff.coulomb === :rf && qn != 0.0 && qm != 0.0
                 u += rf_pair_u(sqrt(r2), qn, qm, ff.rf)
+            elseif ff.coulomb === :ewald && qn != 0.0 && qm != 0.0
+                r = sqrt(r2)
+                u += ff.wolf.ke * qn * qm * erfc(ff.wolf.α * r) / r      # Ewald real space (reciprocal part: sys.recip)
             end
         end
     end
     ff.cap_overlaps && u > ff.cap_min_u && return ff.cap_min_u     # kT cap: min(u_bare, U_cap) (DESIGN §9)
     return u
+end
+
+"""
+    _site_pair_uf(ff, tyn, qn, tym, qm, r2) -> (u, −r du/dr)
+
+One site pair at r² < rc² without the overlap cap — the terms of `pair_energy_virial` (kept identical; used by the site
+cell list, MolCells.jl).
+"""
+@inline function _site_pair_uf(ff::SiteForceField, tyn::Int, qn::Float64, tym::Int, qm::Float64, r2::Float64)
+    u = 0.0; fr = 0.0
+    @inbounds if tyn > 0 && tym > 0
+        σ2 = ff.σ_mix[tyn, tym]^2
+        s6 = (σ2 / r2)^3
+        ϵ = ff.ϵ_mix[tyn, tym]
+        u += 4.0 * ϵ * (s6 * s6 - s6)
+        ff.shift_lj && (u -= ff.u_rc_mix[tyn, tym])
+        fr += 24.0 * ϵ * (2.0 * s6 * s6 - s6)
+    end
+    if qn != 0.0 && qm != 0.0
+        α = ff.wolf.α; ke = ff.wolf.ke
+        if ff.coulomb === :wolf
+            r = sqrt(r2)
+            u += wolf_pair_u(r, qn, qm, ff.wolf)
+            fr += ke * qn * qm * (erfc(α * r) / r + (2.0 * α / SQRT_PI) * exp(-α * α * r2))
+        elseif ff.coulomb === :rf
+            r = sqrt(r2)
+            u += rf_pair_u(r, qn, qm, ff.rf)
+            fr += rf_pair_fr(r, qn, qm, ff.rf)
+        elseif ff.coulomb === :ewald
+            r = sqrt(r2)
+            u += ke * qn * qm * erfc(α * r) / r
+            fr += ke * qn * qm * (erfc(α * r) / r + (2.0 * α / SQRT_PI) * exp(-α * α * r2))
+        end
+    end
+    return u, fr
 end
 
 """
@@ -612,6 +918,7 @@ function pair_energy_virial(sys::RigidSystem, ff::SiteForceField, i::Int, j::Int
     end
     si = sys.site_start[i]; sj = sys.site_start[j]
     rc2 = ff.rc2
+    wrap = _site_images(ff, L) && _pair_wraps(Rx, Ry, Rz, sys.ext[i] + sys.ext[j], L)
     u = 0.0; w = 0.0
     α = ff.wolf.α; ke = ff.wolf.ke
     @inbounds for n in 1:ti.n_sites
@@ -621,13 +928,18 @@ function pair_energy_virial(sys::RigidSystem, ff::SiteForceField, i::Int, j::Int
             dx = Rx + sys.site_off[1, sj + m] - ox
             dy = Ry + sys.site_off[2, sj + m] - oy
             dz = Rz + sys.site_off[3, sj + m] - oz
+            Rwx = Rx; Rwy = Ry; Rwz = Rz                     # COM separation of the image this site pair uses (virial)
+            if wrap                                          # dx − L·round(dx/L) = _min_image(dx, L), bitwise
+                kx = L * round(dx / L); ky = L * round(dy / L); kz = L * round(dz / L)
+                dx -= kx; dy -= ky; dz -= kz; Rwx -= kx; Rwy -= ky; Rwz -= kz
+            end
             r2 = dx * dx + dy * dy + dz * dz
             (molcut || r2 < rc2) || continue
             tym = tj.site_type[m]
             fr = 0.0                       # −du/dr · r  (site pair)
             if tyn > 0 && tym > 0
                 if ff.cap_overlaps && r2 < ff.rcap2_mix[tyn, tym]
-                    return ff.ucap_mix[tyn, tym], 0.0
+                    return _canonical_ucap(sys, ff, i, j, ff.ucap_mix[tyn, tym]), 0.0
                 end
                 σ2 = ff.σ_mix[tyn, tym]^2
                 s6 = (σ2 / r2)^3
@@ -646,9 +958,13 @@ function pair_energy_virial(sys::RigidSystem, ff::SiteForceField, i::Int, j::Int
                 r = sqrt(r2)
                 u += rf_pair_u(r, qn, qm, ff.rf)
                 fr += rf_pair_fr(r, qn, qm, ff.rf)
+            elseif ff.coulomb === :ewald && qn != 0.0 && qm != 0.0
+                r = sqrt(r2)
+                u += ke * qn * qm * erfc(α * r) / r                      # Ewald real space (reciprocal part: sys.recip)
+                fr += ke * qn * qm * (erfc(α * r) / r + (2.0 * α / SQRT_PI) * exp(-α * α * r2))
             end
             # R_ij · r̂^{nm} (−du/dr) = (R·r)/r² · (−r du/dr)
-            w += (Rx * dx + Ry * dy + Rz * dz) / r2 * fr
+            w += (Rwx * dx + Rwy * dy + Rwz * dz) / r2 * fr
         end
     end
     ff.cap_overlaps && u > ff.cap_min_u && return ff.cap_min_u, 0.0   # kT cap: capped pairs carry no virial
@@ -672,17 +988,51 @@ selection of the overlapping molecule as the next mover certain.
 """
 const MOBILITY_LOG_MAX = 600.0
 @inline _mobility(β::Float64, φ::Float64) = exp(min(β * φ, MOBILITY_LOG_MAX))
+# bins of the per-rung dihedral histograms of a ladder run (`track_dihedrals` of init_rigid_ekmc_run; 10° each)
+const DIH_BINS = 36
 
 "Smallest number of molecules for which the pair-row loops are threaded."
 const PARALLEL_MIN_MOL = 96
 
 @inline _use_threads(N::Int) = Threads.nthreads() > 1 && N >= PARALLEL_MIN_MOL
 
-"Fill row_u[j], row_w[j] = pair energy/virial of molecule k with every j ≠ k."
+"""
+Fill row_u[j], row_w[j] = pair energy/virial of molecule k with every j ≠ k. With reciprocal-space Ewald (`sys.recip`)
+and `recip = true` the Fourier pair term ψ_kj (k at its current pose, the others committed) is added to row_u (row_w
+carries the real-space virial only); `recip = false` gives the real-space + LJ row (candidate rows keep the reciprocal
+part separately, EwaldRecip.jl).
+"""
 function eval_row!(row_u::Vector{Float64}, row_w::Vector{Float64}, sys::RigidSystem,
-                   ff::SiteForceField, k::Int)
+                   ff::SiteForceField, k::Int; recip::Bool=true)
     N = sys.n_mol
-    if _use_threads(N)
+    c = sys.cells
+    D = _dev_for(sys, ff)
+    if D !== nothing                                       # device rows (DevicePairs.jl, DESIGN §15 G2): k at its current pose
+        _dp_row!(row_u, row_w, D, sys, k)
+        n = -2
+    elseif c isa SiteCells && _cells_for(c, ff) && site_cells_row!(row_u, row_w, c, sys, ff, k)
+        n = -2                                         # row done by the site cell list
+    else
+        n = (c isa MolCells && _cells_for(c, ff)) ? cells_gather!(c, sys, k) : -1
+    end
+    if n == -2
+    elseif n >= 0                                          # cell list: every molecule not gathered is beyond the pair range
+        fill!(row_u, 0.0); fill!(row_w, 0.0)
+        nbr = c.nbr
+        if _use_threads(n)
+            Threads.@threads :static for t in 1:n
+                @inbounds j = nbr[t]
+                u, w = pair_energy_virial(sys, ff, k, j)
+                @inbounds row_u[j] = u; @inbounds row_w[j] = w
+            end
+        else
+            @inbounds for t in 1:n
+                j = nbr[t]
+                u, w = pair_energy_virial(sys, ff, k, j)
+                row_u[j] = u; row_w[j] = w
+            end
+        end
+    elseif _use_threads(N)
         Threads.@threads :static for j in 1:N
             if j != k
                 u, w = pair_energy_virial(sys, ff, k, j)
@@ -696,6 +1046,7 @@ function eval_row!(row_u::Vector{Float64}, row_w::Vector{Float64}, sys::RigidSys
             row_u[j] = u; row_w[j] = w
         end
     end
+    recip && _has_recip(sys, ff) && recip_row_add!(row_u, sys.recip, sys, k)
     @inbounds row_u[k] = 0.0; @inbounds row_w[k] = 0.0
     return nothing
 end
@@ -727,14 +1078,24 @@ function _row_energy_sum(sys::RigidSystem, ff::SiteForceField, k::Int)::Float64
 end
 
 "Removal energy u_k = Σ_{j≠k} u_kj (the eKMC molecular energy, Tan 2017 Eq. 1a)."
-removal_energy(sys::RigidSystem, ff::SiteForceField, k::Int)::Float64 = _row_energy_sum(sys, ff, k)
+removal_energy(sys::RigidSystem, ff::SiteForceField, k::Int)::Float64 =
+    _row_energy_sum(sys, ff, k) + (!_has_recip(sys, ff) ? 0.0 : recip_removal(sys.recip, sys, k))
 
 # Per-task partial sums are indexed by the task number t (rows i ≡ t mod nt, which also balances the
 # triangular loop), never by Threads.threadid(): with Julia ≥ 1.12 the default pool's thread ids start
 # at 2 when an interactive thread exists, so threadid()-indexed arrays overflow.
 
-"Total intermolecular pair energy (no tail, no Wolf constants)."
+"""
+Total intermolecular pair energy (no tail, no Wolf constants). With reciprocal-space Ewald the structure factors are
+rebuilt from the current positions and the Fourier and image terms added (Σ = `ewald_energy(...).total` + LJ).
+"""
 function total_pair_energy(sys::RigidSystem, ff::SiteForceField)::Float64
+    !_has_recip(sys, ff) && return _total_pair_energy_real(sys, ff)
+    recip_rebuild!(sys.recip, sys)
+    return _total_pair_energy_real(sys, ff) + recip_energy_total(sys.recip, sys)
+end
+
+function _total_pair_energy_real(sys::RigidSystem, ff::SiteForceField)::Float64
     N = sys.n_mol
     if _use_threads(N)
         nt = Threads.nthreads()
@@ -755,8 +1116,20 @@ function total_pair_energy(sys::RigidSystem, ff::SiteForceField)::Float64
     return U
 end
 
-"Total intermolecular pair energy and molecular virial."
+"""
+    total_pair_energy_virial(sys, ff) -> (U, W)
+
+Total pair energy (as `total_pair_energy`, Fourier and image terms included with reciprocal-space Ewald) and the
+real-space molecular virial (the reciprocal virial is not implemented: `pressure` returns NaN with Ewald).
+"""
 function total_pair_energy_virial(sys::RigidSystem, ff::SiteForceField)
+    U, W = _total_pair_energy_virial_real(sys, ff)
+    !_has_recip(sys, ff) && return U, W
+    recip_rebuild!(sys.recip, sys)
+    return U + recip_energy_total(sys.recip, sys), W
+end
+
+function _total_pair_energy_virial_real(sys::RigidSystem, ff::SiteForceField)
     N = sys.n_mol
     if _use_threads(N)
         nt = Threads.nthreads()
@@ -820,14 +1193,17 @@ end
 """
     wolf_constant_energy(sys, ff)
 
-Configuration-independent Wolf terms (self + intramolecular exclusion) of all molecules; add to the
-pair energy to compare absolute energies with Ewald.
+Configuration-independent Coulomb terms (Wolf: self + intramolecular exclusion; RF: excluded-pair + self) of all rigid
+molecules; add to the pair energy to compare absolute energies with Ewald / GROMACS. Flexible molecules are skipped: their
+terms depend on the conformation and are part of `flex_intra_energy`.
 """
 function wolf_constant_energy(sys::RigidSystem, ff::SiteForceField)::Float64
     ff.coulomb === :none && return 0.0
     E = 0.0
     for i in 1:sys.n_mol
-        E += coulomb_molecule_constant(sys.templates[sys.tmpl[i]], ff)
+        t = sys.templates[sys.tmpl[i]]
+        # a flexible molecule carries these terms, conformation-dependent, in flex_intra_energy (RF and Wolf)
+        isflexible(t) || (E += coulomb_molecule_constant(t, ff))
     end
     return E
 end
@@ -845,15 +1221,7 @@ for `:rf`, where GROMACS carries them in a decoupling ΔG — the chemical poten
 function coulomb_molecule_constant(t::RigidTemplate, ff::SiteForceField)::Float64
     E = 0.0
     if ff.coulomb === :wolf
-        wp = ff.wolf
-        for n in 1:t.n_sites
-            E -= wp.ke * (erfc(wp.α * wp.rc) / (2 * wp.rc) + wp.α / SQRT_PI) * t.site_q[n]^2
-            for m in n+1:t.n_sites
-                (t.site_q[n] == 0.0 || t.site_q[m] == 0.0) && continue
-                r = norm(t.sites_body[:, n] - t.sites_body[:, m])
-                E -= wp.ke * t.site_q[n] * t.site_q[m] / r - wolf_pair_u(r, t.site_q[n], t.site_q[m], wp)
-            end
-        end
+        E += wolf_molecule_energy(t.site_q, t.sites_body, ff.wolf)
     elseif ff.coulomb === :rf
         p = ff.rf
         E += rf_self_energy(t.site_q, p)
@@ -883,6 +1251,7 @@ U_tail(V) entering an NPT Metropolis acceptance (the two differ by ≈ (8π/3)ρ
 for water at r_c = 10 Å). Use `:thermodynamic` when comparing with `run_rigid_mc!` NPT densities.
 """
 function pressure(sys::RigidSystem, ff::SiteForceField, W::Float64; tail::Symbol=:virial)::Float64
+    _has_recip(sys, ff) && (W += recip_virial(sys.recip, sys))   # reciprocal molecular virial (E6): Ewald and the PME split
     V = sys.L^3
     tail in (:virial, :thermodynamic) || error("pressure: tail must be :virial or :thermodynamic")
     P_tail = tail === :virial ? lrc_pressure(sys, ff) : lrc_energy(sys, ff) / V
@@ -903,16 +1272,19 @@ end
 
 Place molecules one by one at uniform random positions/orientations, rejecting placements whose
 pair energy with the molecules already placed is capped (overlapping). Equilibrate afterwards.
+Molecules are placed largest extent first (stable order otherwise): a large solute placed last into a
+liquid-density box of solvent finds no free cavity (1-propanol in 500 SPC/E, seed 1, JOURNAL 54).
 """
 function random_rigid_system!(sys::RigidSystem, ff::SiteForceField; max_tries::Int=10_000)
     L = sys.L
-    for i in 1:sys.n_mol
+    order = sortperm(sys.ext; rev=true, alg=Base.Sort.DEFAULT_STABLE)
+    for (k, i) in enumerate(order)
         placed = false
         for _ in 1:max_tries
             com = MVector{3,Float64}(rand(sys.rng) * L, rand(sys.rng) * L, rand(sys.rng) * L)
             set_molecule!(sys, i, com, uniform_random_quaternion(sys.rng))
             ok = true
-            for j in 1:i-1
+            for j in view(order, 1:k-1)
                 u = pair_energy(sys, ff, i, j)
                 if u >= minimum(ff.ucap_mix) * 0.999
                     ok = false; break
@@ -1076,6 +1448,7 @@ function rigid_forces_torques!(F::Matrix{Float64}, τ::Matrix{Float64}, sys::Rig
         end
         ti = sys.templates[sys.tmpl[i]]; tj = sys.templates[sys.tmpl[j]]
         si = sys.site_start[i]; sj = sys.site_start[j]
+        wrap = _site_images(ff, L) && _pair_wraps(Rx, Ry, Rz, sys.ext[i] + sys.ext[j], L)
         # capped pair (geometric trigger, or bare energy above the kT cap)? then its cap energy and no
         # force — exactly as pair_energy
         capped = false
@@ -1086,6 +1459,9 @@ function rigid_forces_torques!(F::Matrix{Float64}, τ::Matrix{Float64}, sys::Rig
                 dx = Rx + sys.site_off[1, sj + m] - sys.site_off[1, si + n]
                 dy = Ry + sys.site_off[2, sj + m] - sys.site_off[2, si + n]
                 dz = Rz + sys.site_off[3, sj + m] - sys.site_off[3, si + n]
+                if wrap
+                    dx = _min_image(dx, L); dy = _min_image(dy, L); dz = _min_image(dz, L)
+                end
                 r2 = dx * dx + dy * dy + dz * dz
                 (molcut || r2 < ff.rc2) || continue
                 if r2 < ff.rcap2_mix[tyn, tym]
@@ -1103,6 +1479,9 @@ function rigid_forces_torques!(F::Matrix{Float64}, τ::Matrix{Float64}, sys::Rig
             for m in 1:tj.n_sites
                 px, py, pz = sys.site_off[1, sj + m], sys.site_off[2, sj + m], sys.site_off[3, sj + m]
                 dx = Rx + px - ox; dy = Ry + py - oy; dz = Rz + pz - oz
+                if wrap
+                    dx = _min_image(dx, L); dy = _min_image(dy, L); dz = _min_image(dz, L)
+                end
                 r2 = dx * dx + dy * dy + dz * dz
                 (molcut || r2 < ff.rc2) || continue
                 tym = tj.site_type[m]; qm = tj.site_q[m]
@@ -1184,7 +1563,7 @@ function minimize_rigid!(sys::RigidSystem, ff::SiteForceField; nsteps::Int=1000,
             if e > 0.0 && tn > 0.0
                 θ = h * tn / (e * e * gmax)
                 q = quat_mul(_axis_angle_quaternion(τ[1, i] / tn, τ[2, i] / tn, τ[3, i] / tn, θ), q)
-                q ./= sqrt(sum(abs2, q))
+                q = q ./ sqrt(sum(abs2, q))
             end
             set_molecule!(sys, i, com, q)
         end
@@ -1215,7 +1594,7 @@ end
 @inline function quat_mul(q1::AbstractVector{Float64}, q2::AbstractVector{Float64})
     w1, x1, y1, z1 = q1[1], q1[2], q1[3], q1[4]
     w2, x2, y2, z2 = q2[1], q2[2], q2[3], q2[4]
-    return MVector{4,Float64}(w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+    return SVector{4,Float64}(w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
                               w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
                               w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
                               w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2)
@@ -1240,8 +1619,9 @@ mutable struct RigidMCStats
     vol_att::Int; vol_acc::Int
     site_att::Int; site_acc::Int       # flexible molecules: single-site displacements
     swap_att::Int; swap_acc::Int       # flexible molecules: conformer exchanges with the reservoir
+    tors_att::Int; tors_acc::Int       # flexible molecules: rigid-fragment torsion rotations (JOURNAL 80)
 end
-RigidMCStats() = RigidMCStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+RigidMCStats() = RigidMCStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 
 "Metropolis translation of molecule i by a uniform random displacement in a cube of half-side δ."
 function mc_translate!(sys::RigidSystem, ff::SiteForceField, i::Int, δ::Float64, st::RigidMCStats)::Bool
@@ -1256,6 +1636,7 @@ function mc_translate!(sys::RigidSystem, ff::SiteForceField, i::Int, δ::Float64
     ΔU = removal_energy(sys, ff, i) - u_old
     if ΔU <= 0.0 || rand(sys.rng) < exp(-sys.β * ΔU)
         st.trans_acc += 1
+        molecule_committed!(sys, i)
         return true
     end
     set_molecule!(sys, i, com_old, q)
@@ -1273,6 +1654,7 @@ function mc_rotate!(sys::RigidSystem, ff::SiteForceField, i::Int, δθ::Float64,
     ΔU = removal_energy(sys, ff, i) - u_old
     if ΔU <= 0.0 || rand(sys.rng) < exp(-sys.β * ΔU)
         st.rot_acc += 1
+        molecule_committed!(sys, i)
         return true
     end
     set_molecule!(sys, i, com, q_old)
@@ -1289,6 +1671,7 @@ function mc_reorient!(sys::RigidSystem, ff::SiteForceField, i::Int, st::RigidMCS
     ΔU = removal_energy(sys, ff, i) - u_old
     if ΔU <= 0.0 || rand(sys.rng) < exp(-sys.β * ΔU)
         st.reor_acc += 1
+        molecule_committed!(sys, i)
         return true
     end
     set_molecule!(sys, i, com, q_old)
@@ -1320,6 +1703,43 @@ function mc_site_move!(sys::RigidSystem, ff::SiteForceField, i::Int, δ::Float64
     ΔU = removal_energy(sys, ff, i) + flex_intra_energy(t, ff, sys.body[i]) - u_old
     if ΔU <= 0.0 || rand(sys.rng) < exp(-sys.β * ΔU)
         st.site_acc += 1
+        molecule_committed!(sys, i)
+        return true
+    end
+    _set_body!(sys, i, body_old); sys.ext[i] = ext_old
+    set_molecule!(sys, i, com_old, q_old)
+    return false
+end
+
+"""
+    mc_torsion_move!(sys, ff, i, φmax, st) -> accepted
+
+Metropolis torsion move of flexible molecule i (yardstick for the rejection-free LM_D slot, JOURNAL 80): a random
+rotatable bond (`rotatable_bonds`), the fragment rotated by φ uniform in [−φmax, φmax] in the body frame, body re-centred
+and the COM shifted at fixed orientation (volume-preserving, symmetric), accepted on ΔU_intra + ΔU_inter. Single-site
+moves alone do not cross heavy-atom torsion barriers (JOURNAL 79).
+"""
+function mc_torsion_move!(sys::RigidSystem, ff::SiteForceField, i::Int, φmax::Float64, st::RigidMCStats)::Bool
+    t = sys.templates[sys.tmpl[i]]
+    isflexible(t) || return false
+    rb = rotatable_bonds(t)
+    isempty(rb) && return false
+    st.tors_att += 1
+    u_old = removal_energy(sys, ff, i) + flex_intra_energy(t, ff, sys.body[i])
+    com_old = MVector{3,Float64}(sys.com[1, i], sys.com[2, i], sys.com[3, i])
+    q_old = MVector{4,Float64}(sys.quat[1, i], sys.quat[2, i], sys.quat[3, i], sys.quat[4, i])
+    body_old = copy(sys.body[i]); ext_old = sys.ext[i]
+    Y = copy(sys.body[i])
+    (a, b, mov) = rb[rand(sys.rng, 1:length(rb))]
+    rotate_fragment!(Y, a, b, mov, (2rand(sys.rng) - 1) * φmax)
+    c = (Y * t.site_mass) ./ sum(t.site_mass); Y .-= c
+    sh = quaternion_to_rotation_matrix(q_old) * c
+    _set_body!(sys, i, Y)
+    set_molecule!(sys, i, MVector{3,Float64}(com_old[1] + sh[1], com_old[2] + sh[2], com_old[3] + sh[3]), q_old)
+    ΔU = removal_energy(sys, ff, i) + flex_intra_energy(t, ff, sys.body[i]) - u_old
+    if ΔU <= 0.0 || rand(sys.rng) < exp(-sys.β * ΔU)
+        st.tors_acc += 1
+        molecule_committed!(sys, i)
         return true
     end
     _set_body!(sys, i, body_old); sys.ext[i] = ext_old
@@ -1347,6 +1767,7 @@ function mc_conformer_swap!(sys::RigidSystem, ff::SiteForceField, i::Int, res::C
     ΔU = removal_energy(sys, ff, i) - u_old
     if ΔU <= 0.0 || rand(sys.rng) < exp(-sys.β * ΔU)
         st.swap_acc += 1
+        molecule_committed!(sys, i)
         return true
     end
     _set_body!(sys, i, body_old); sys.ext[i] = ext_old
@@ -1380,6 +1801,8 @@ function mc_volume_trial!(sys::RigidSystem, ff::SiteForceField, Pext::Float64, m
     end
     sys.L = L_old
     sys.com .= com_old
+    !_has_recip(sys, ff) || recip_rebuild!(sys.recip, sys)      # total_energy rebuilt it at the trial volume
+    sys.cells === nothing || cells_rebuild!(sys.cells, sys)
     return false, U_current
 end
 
@@ -1392,6 +1815,7 @@ tail contribution of the inserted molecule, if any, is added by `widom_lrc_shift
 """
 function widom_rigid(sys::RigidSystem, ff::SiteForceField, template_idx::Int; ninsert::Int=1000,
                      reservoir::Union{Nothing,ConformerReservoir}=nothing)
+    !_has_recip(sys, ff) || error("widom_rigid: not implemented for reciprocal-space Ewald (use the eKMC/ladder estimators)")
     # temporarily append a ghost molecule
     ghost = RigidSystem(sys.templates, vcat(sys.tmpl, template_idx), sys.L, sys.β, sys.rng)
     ghost.com[:, 1:sys.n_mol] .= sys.com
@@ -1422,6 +1846,10 @@ function widom_lrc_shift(sys::RigidSystem, ff::SiteForceField, template_idx::Int
     return lrc_energy(ghost, ff) - lrc_energy(sys, ff)
 end
 
+# coulomb = :ewald without reciprocal-space state would evaluate only the real-space erfc terms, silently (JOURNAL 121)
+_require_recip(sys, ff, who) = ff.coulomb === :ewald && sys.recip === nothing &&
+    error("$who: coulomb = :ewald but sys has no reciprocal-space state; call attach_ewald!(sys, ff) first")
+
 """
     run_rigid_mc!(sys, ff; sweeps, δ, δθ, Pext=nothing, max_dlnV=0.1, vol_every=1,
                   sample_every=1, block_size=10, widom_template=0, widom_per_sample=0)
@@ -1439,13 +1867,15 @@ hybrid's MC-kernel rate λ (λ = fac·⟨R⟩ gives a relocation fraction ≈ 1/
 eKMC pilot of 2e4 events estimates ⟨R⟩ as M/t_total and can miss the relaxed states entirely in a dense
 liquid (2026-10-12: λ from the pilot ranged over 1e-2 … 4e3 between seeds of the same system, and at λ ≫ R the
 solute is never relocated, so its μ degenerates to the Metropolis removal estimator).
+`torsion_φ > 0` adds, per sweep and flexible molecule, one `mc_torsion_move!` per rotatable bond (half-angle torsion_φ).
 """
 function run_rigid_mc!(sys::RigidSystem, ff::SiteForceField; sweeps::Int, δ::Float64, δθ::Float64,
                        Pext::Union{Nothing,Float64}=nothing, max_dlnV::Float64=0.1,
                        vol_every::Int=1, sample_every::Int=1, block_size::Int=10,
                        widom_template::Int=0, widom_per_sample::Int=0, tail_route::Symbol=:virial,
                        inverse_widom_molecule::Int=0, R_every::Int=0,
-                       reservoirs::Union{Nothing,Vector}=nothing, δ_site::Float64=0.03)
+                       reservoirs::Union{Nothing,Vector}=nothing, δ_site::Float64=0.03, torsion_φ::Float64=0.0)
+    _require_recip(sys, ff, "run_rigid_mc!")
     st = RigidMCStats()
     N = sys.n_mol
     U = total_energy(sys, ff)
@@ -1473,6 +1903,11 @@ function run_rigid_mc!(sys::RigidSystem, ff::SiteForceField; sweeps::Int, δ::Fl
             end
             if reservoirs !== nothing && reservoirs[sys.tmpl[i]] !== nothing
                 mc_conformer_swap!(sys, ff, i, reservoirs[sys.tmpl[i]], st)
+            end
+            if torsion_φ > 0.0                                             # torsion moves (JOURNAL 80)
+                for _ in 1:length(rotatable_bonds(sys.templates[sys.tmpl[i]]))
+                    mc_torsion_move!(sys, ff, i, torsion_φ, st)
+                end
             end
         end
         if Pext !== nothing && sweep % vol_every == 0
@@ -1578,12 +2013,26 @@ eKMC pair bookkeeping (row i of energies and virials, φ_j, Σ_j w_ij, mobilitie
 symmetric, so the kernel preserves the canonical distribution (Metropolis et al. 1953).
 """
 function ekmc_mc_trial!(ek::RigidEKMCState, sys::RigidSystem, ff::SiteForceField, i::Int,
-                        δ::Float64, δθ::Float64; rotate::Bool)::Bool
+                        δ::Float64, δθ::Float64; rotate::Bool, internal::Int=0, δs::Float64=0.0, φ::Float64=0.0)::Bool
     N = sys.n_mol
     ek.mc_trials += 1
     com_old = MVector{3,Float64}(sys.com[1, i], sys.com[2, i], sys.com[3, i])
     q_old = MVector{4,Float64}(sys.quat[1, i], sys.quat[2, i], sys.quat[3, i], sys.quat[4, i])
-    if rotate
+    B0 = nothing; dUin = 0.0
+    if internal != 0                                  # site (LM_S, cube δs) or torsion (LM_D, ±φ) trial of a flexible
+        t = sys.templates[sys.tmpl[i]]                # molecule; ΔU_intra is not scaled by λ (JOURNAL 124)
+        isflexible(t) || error("ekmc_mc_trial!: internal trial on a rigid molecule")
+        B0 = copy(sys.body[i]); u0 = flex_intra_energy(t, ff, B0)
+        if internal == LM_S
+            _place_internal!(sys, i, B0, com_old, q_old, LM_S, rand(sys.rng, 1:t.n_sites), (2rand(sys.rng) - 1) * δs,
+                             (2rand(sys.rng) - 1) * δs, (2rand(sys.rng) - 1) * δs, nothing)
+        else
+            tors = rotatable_bonds(t)
+            isempty(tors) && return false
+            _place_internal!(sys, i, B0, com_old, q_old, LM_D, 0, (2rand(sys.rng) - 1) * φ, 0.0, 0.0, tors[rand(sys.rng, 1:length(tors))])
+        end
+        dUin = flex_intra_energy(t, ff, sys.body[i]) - u0
+    elseif rotate
         set_molecule!(sys, i, com_old, quat_mul(small_rotation_quaternion(sys.rng, δθ), q_old))
     else
         set_molecule!(sys, i, MVector{3,Float64}(com_old[1] + (2rand(sys.rng) - 1) * δ,
@@ -1591,13 +2040,42 @@ function ekmc_mc_trial!(ek::RigidEKMCState, sys::RigidSystem, ff::SiteForceField
                                                  com_old[3] + (2rand(sys.rng) - 1) * δ), q_old)
     end
     eval_row!(ek.row_u, ek.row_w, sys, ff, i)
-    ΔU = 0.0
+    # fractional molecule (coupling ladder): the trial is a Metropolis step on H_k, so its pairs are scaled by λ; the
+    # bare values are kept aside and committed only on acceptance
+    bare_row = nothing; bare_s = 0.0; bare_sw = 0.0
+    if ek.frac > 0
+        s = ek.frac; λ = ek.lam[s]
+        if i == s
+            bare_row = (copy(ek.row_u), copy(ek.row_w))
+            ek.row_u .*= λ; ek.row_w .*= λ
+        else
+            bare_s = ek.row_u[s]; bare_sw = ek.row_w[s]
+            ek.row_u[s] *= λ; ek.row_w[s] *= λ
+        end
+    end
+    ΔU = dUin
     @inbounds for j in 1:N
         j == i && continue
         ΔU += ek.row_u[j] - ek.pair_u[i, j]
     end
+    e_new = 0.0
+    if _has_recip(sys, ff)                            # image energy of i at the trial pose (λ-scaled for the fractional molecule)
+        e_new = recip_image_now(sys.recip, sys, i)
+        ΔU += (i == ek.frac ? ek.lam[i] : 1.0) * (e_new - sys.recip.eimg[i])
+    end
     if ΔU <= 0.0 || rand(sys.rng) < exp(-sys.β * ΔU)
         β = sys.β
+        molecule_committed!(sys, i)
+        if ek.frac > 0
+            s = ek.frac
+            if i == s
+                ek.bare_u .= bare_row[1]; ek.bare_w .= bare_row[2]
+                ek.frac_u = sum(ek.bare_u) + e_new; ek.frac_w = sum(ek.bare_w)
+            else
+                ek.frac_u += bare_s - ek.bare_u[i]; ek.frac_w += bare_sw - ek.bare_w[i]
+                ek.bare_u[i] = bare_s; ek.bare_w[i] = bare_sw
+            end
+        end
         phii = 0.0; wi = 0.0
         @inbounds for j in 1:N
             j == i && continue
@@ -1606,17 +2084,19 @@ function ekmc_mc_trial!(ek::RigidEKMCState, sys::RigidSystem, ff::SiteForceField
             ek.pair_w[i, j] = ek.row_w[j]; ek.pair_w[j, i] = ek.row_w[j]
             if du != 0.0
                 ek.phi[j] += du
-                ek.m[j] = ek.c[j] * _mobility(β, ek.phi[j])
+                ek.m[j] = _mob(ek, β, j)
             end
             ek.wsum[j] += dw
             phii += ek.row_u[j]; wi += ek.row_w[j]
         end
+        !_has_recip(sys, ff) || (phii += (i == ek.frac ? ek.lam[i] : 1.0) * e_new)
         ek.phi[i] = phii; ek.wsum[i] = wi
-        ek.m[i] = ek.c[i] * _mobility(β, phii)
+        ek.m[i] = _mob(ek, β, i)
         ek.R = sum(ek.m)                      # never incremental (see update_rigid_ekmc_after_move!)
         ek.mc_accepted += 1
         return true
     end
+    B0 === nothing || _set_body!(sys, i, B0)
     set_molecule!(sys, i, com_old, q_old)
     return false
 end
@@ -1638,6 +2118,49 @@ function ekmc_mc_sweep!(ek::RigidEKMCState, sys::RigidSystem, ff::SiteForceField
     return nothing
 end
 
+"""
+    ekmc_mc_sweep_local!(ek, sys, ff, δ, δθ, r_loc) -> n_shell
+
+Local Metropolis sweep around the fractional molecule s (DESIGN §10.8, R2c): one translation and one rotation trial
+per molecule for the n_shell molecules whose COM lies within r_loc of the COM of s (s itself fixed during the sweep),
+each selected uniformly from that fixed set, and a trial that would carry the molecule OUT of the sphere is rejected
+(so the selection set is the same before and after every accepted move: symmetric proposal, detailed balance with H_k).
+The shell changes only through relocations and the moves of s. Then one translation and one rotation trial of s itself
+(ordinary symmetric trials). Cost ≈ 2(n_shell + 1) row evaluations instead of 2N.
+"""
+function ekmc_mc_sweep_local!(ek::RigidEKMCState, sys::RigidSystem, ff::SiteForceField, δ::Float64, δθ::Float64, r_loc::Float64)
+    s = ek.frac
+    s > 0 || error("ekmc_mc_sweep_local!: no fractional molecule")
+    N = sys.n_mol; L = sys.L; r2 = r_loc * r_loc
+    cs = (sys.com[1, s], sys.com[2, s], sys.com[3, s])
+    inside(i) = begin
+        dx = _min_image(sys.com[1, i] - cs[1], L); dy = _min_image(sys.com[2, i] - cs[2], L); dz = _min_image(sys.com[3, i] - cs[3], L)
+        dx * dx + dy * dy + dz * dz < r2
+    end
+    shell = [i for i in 1:N if i != s && inside(i)]
+    n = length(shell)
+    for _ in 1:n
+        for rot in (false, true)
+            i = shell[rand(sys.rng, 1:n)]
+            com_old = MVector{3,Float64}(sys.com[1, i], sys.com[2, i], sys.com[3, i])
+            q_old = MVector{4,Float64}(sys.quat[1, i], sys.quat[2, i], sys.quat[3, i], sys.quat[4, i])
+            if ekmc_mc_trial!(ek, sys, ff, i, δ, δθ; rotate=rot) && !inside(i)
+                # the accepted move left the sphere: undo it (rejection keeps the selection set fixed)
+                set_molecule!(sys, i, com_old, q_old)
+                update_rigid_ekmc_after_move!(ek, sys, ff, i)
+                ek.mc_accepted -= 1
+            end
+        end
+    end
+    if ek.lam[s] > 0.0
+        ekmc_mc_trial!(ek, sys, ff, s, δ, δθ; rotate=false)
+        ekmc_mc_trial!(ek, sys, ff, s, δ, δθ; rotate=true)
+    end
+    ek.R = sum(ek.m)
+    ek.mc_events += 1
+    return n
+end
+
 "Total molecular virial from the maintained pair virials."
 ekmc_virial(ek::RigidEKMCState) = 0.5 * sum(ek.wsum)
 # mobility of molecule i: an absent fractional molecule (λ = 0) is never a mover
@@ -1646,6 +2169,9 @@ ekmc_virial(ek::RigidEKMCState) = 0.5 * sum(ek.wsum)
 "Recompute all pair energies and virials, φ, mobilities and R from scratch."
 function rebuild_rigid_ekmc!(ek::RigidEKMCState, sys::RigidSystem, ff::SiteForceField)
     N = sys.n_mol
+    !_has_recip(sys, ff) || recip_rebuild!(sys.recip, sys)
+    sys.cells === nothing || cells_rebuild!(sys.cells, sys)
+    sys.dev === nothing || dp_sync!(sys.dev.D, sys)
     fill!(ek.pair_u, 0.0); fill!(ek.phi, 0.0); fill!(ek.pair_w, 0.0); fill!(ek.wsum, 0.0)
     if _use_threads(N)
         nt = Threads.nthreads()
@@ -1670,6 +2196,24 @@ function rebuild_rigid_ekmc!(ek::RigidEKMCState, sys::RigidSystem, ff::SiteForce
             ek.wsum[i] += w; ek.wsum[j] += w
         end
     end
+    if _has_recip(sys, ff)                           # Fourier pair terms ψ_ij = Σ_k c_k Re[S_i^* S_j]: one product Sᴴ diag(c) S
+        Rr = sys.recip
+        # on the backend with :double; with :mixed the rebuild is the exact Float64 resynchronisation (host)
+        # Re[Sᴴ diag(c) S] = Srᵀ diag(c ⊗ (1,1)) Sr with Sr the real (interleaved Re, Im) view: one real product
+        Ψ = if Rr isa PMERecip
+            recip_pair_matrix(Rr, sys)                 # SPME cross terms Q_m·Φ_n (PMERecip.jl)
+        elseif Rr.precision === :double
+            Array(transpose(Rr.Sdr) * (repeat(Rr.cd; inner=2) .* Rr.Sdr))
+        else
+            Sr = _realview(Rr.S); transpose(Sr) * (repeat(Rr.c; inner=2) .* Sr)
+        end
+        @inbounds for j in 1:N, i in 1:N
+            i == j || (ek.pair_u[i, j] += Ψ[i, j])
+        end
+        @inbounds for i in 1:N
+            ek.phi[i] = sum(view(ek.pair_u, :, i))
+        end
+    end
     if ek.frac > 0                                     # fractional molecule: store the bare row, scale the matrix
         s = ek.frac; λ = ek.lam[s]
         ek.frac_u = 0.0; ek.frac_w = 0.0
@@ -1683,6 +2227,16 @@ function rebuild_rigid_ekmc!(ek::RigidEKMCState, sys::RigidSystem, ff::SiteForce
             ek.phi[i] = sum(view(ek.pair_u, :, i)); ek.wsum[i] = sum(view(ek.pair_w, :, i))
         end
     end
+    if _has_recip(sys, ff)                           # image energies e_i (EwaldRecip.jl): per-molecule part of φ_i
+        @inbounds for i in 1:N
+            e = sys.recip.eimg[i]
+            if i == ek.frac
+                ek.frac_u += e; ek.phi[i] += ek.lam[i] * e
+            else
+                ek.phi[i] += e
+            end
+        end
+    end
     R = 0.0
     for i in 1:N
         ek.m[i] = _mob(ek, sys.β, i); R += ek.m[i]
@@ -1692,11 +2246,25 @@ function rebuild_rigid_ekmc!(ek::RigidEKMCState, sys::RigidSystem, ff::SiteForce
     return nothing
 end
 
+"Σ_i λ_i e_i: the image energies inside φ (λ-scaled for the fractional molecule)."
+function _image_energy_sum(ek::RigidEKMCState, sys::RigidSystem)::Float64
+    E = 0.0
+    @inbounds for i in 1:sys.n_mol
+        E += (i == ek.frac ? ek.lam[i] : 1.0) * sys.recip.eimg[i]
+    end
+    return E
+end
+
 "Appendix-1 update after molecule k has been moved: row/column k of energies and virials, all φ_j, Σ_j w_ij, mobilities, R."
 function update_rigid_ekmc_after_move!(ek::RigidEKMCState, sys::RigidSystem, ff::SiteForceField, k::Int)
     N = sys.n_mol
     β = sys.β
-    eval_row!(ek.row_u, ek.row_w, sys, ff, k)          # threaded when N ≥ PARALLEL_MIN_MOL
+    molecule_committed!(sys, k)                         # reciprocal space S_k, ΔS_k, Stot, e_k; cell list (no-ops otherwise)
+    eval_row!(ek.row_u, ek.row_w, sys, ff, k; recip=false)   # threaded when N ≥ PARALLEL_MIN_MOL
+    if _has_recip(sys, ff)                              # Fourier row from the committed column S_k (no recomputation)
+        recip_row_add_committed!(ek.row_u, sys.recip, sys, k)
+        @inbounds ek.row_u[k] = 0.0
+    end
     if ek.frac > 0                                      # fractional molecule: bare row kept, matrix entries scaled by λ
         s = ek.frac; λ = ek.lam[s]
         if k == s
@@ -1728,6 +2296,10 @@ function update_rigid_ekmc_after_move!(ek::RigidEKMCState, sys::RigidSystem, ff:
         end
         phik += u_new; wk += w_new
     end
+    if _has_recip(sys, ff)
+        e = sys.recip.eimg[k]
+        k == ek.frac ? (ek.frac_u += e; phik += ek.lam[k] * e) : (phik += e)
+    end
     ek.phi[k] = phik; ek.wsum[k] = wk
     ek.m[k] = _mob(ek, β, k)
     # R is always resummed: mobilities span ~50 orders of magnitude (a relocated molecule can have
@@ -1737,6 +2309,31 @@ function update_rigid_ekmc_after_move!(ek::RigidEKMCState, sys::RigidSystem, ff:
     R = sum(ek.m)
     ek.R = R
     (R > 0.0 && isfinite(R)) || error("rigid eKMC: total rate R = $R after moving molecule $k")
+    return nothing
+end
+
+"""
+    ekmc_relabel_fractional!(ek, β, s, j)
+
+Identity relabelling at λ = 1 (CouplingLadder `relabel_rate`): s becomes a whole molecule and j the fractional one. At
+λ = 1 the stored matrices hold unscaled pair energies for both, so nothing is re-evaluated: the bare row of j is read
+from the matrix, frac_u = φ_j, frac_w = Σ_m w_jm, and the per-molecule rate scales of s and j are exchanged (the ladder's
+c_K goes to j, the species scale to s). Exact, O(N).
+"""
+function ekmc_relabel_fractional!(ek::RigidEKMCState, β::Float64, s::Int, j::Int)
+    (ek.frac == s && s != j && ek.lam[s] == 1.0 && ek.lam[j] == 1.0) ||
+        error("ekmc_relabel_fractional!: needs the fractional molecule $s at λ = 1 and another whole molecule j")
+    N = length(ek.phi)
+    @inbounds for m in 1:N
+        ek.bare_u[m] = ek.pair_u[j, m]; ek.bare_w[m] = ek.pair_w[j, m]
+    end
+    ek.frac = j
+    ek.frac_u = ek.phi[j]; ek.frac_w = ek.wsum[j]          # φ_j includes the image energy e_j (λ = 1)
+    ek.c[s], ek.c[j] = ek.c[j], ek.c[s]
+    ek.m[s] = _mob(ek, β, s); ek.m[j] = _mob(ek, β, j)
+    R = sum(ek.m)
+    ek.R = R
+    (R > 0.0 && isfinite(R)) || error("rigid eKMC: total rate R = $R after relabelling $s → $j")
     return nothing
 end
 
@@ -1775,7 +2372,7 @@ end
 Number of molecule pairs (k, j) that `pair_energy(sys, ff, k, j)` would return as capped (a LJ site pair
 closer than the overlap radius) and the sum of their cap energies, found without evaluating any energy:
 COM pre-filter against extent_k + extent_j + r_cap, then site distances with early exit (same site order
-as `pair_energy`, so the same cap value). O(N) distance checks, ≈ 20× cheaper than a row. Used by the
+as `pair_energy`, then `_canonical_ucap`, so the same cap value). O(N) distance checks, ≈ 20× cheaper than a row. Used by the
 overlap fast path of `run_rigid_ekmc!` (DESIGN §5c item 1).
 """
 function capped_overlaps(sys::RigidSystem, ff::SiteForceField, k::Int)
@@ -1793,6 +2390,7 @@ function capped_overlaps(sys::RigidSystem, ff::SiteForceField, k::Int)
         dmax = sys.ext[k] + sys.ext[j] + rcap
         Rx * Rx + Ry * Ry + Rz * Rz > dmax * dmax && continue
         sj = sys.site_start[j]
+        wrapk = _site_images(ff, L) && _pair_wraps(Rx, Ry, Rz, sys.ext[k] + sys.ext[j], L)
         found = false; ucap = 0.0
         for a in 1:tk.n_sites
             ta = tk.site_type[a]
@@ -1804,6 +2402,9 @@ function capped_overlaps(sys::RigidSystem, ff::SiteForceField, k::Int)
                 dx = Rx + sys.site_off[1, sj + b] - ox
                 dy = Ry + sys.site_off[2, sj + b] - oy
                 dz = Rz + sys.site_off[3, sj + b] - oz
+                if wrapk
+                    dx = _min_image(dx, L); dy = _min_image(dy, L); dz = _min_image(dz, L)
+                end
                 if dx * dx + dy * dy + dz * dz < ff.rcap2_mix[ta, tb]
                     found = true; ucap = ff.ucap_mix[ta, tb]
                     break
@@ -1812,7 +2413,7 @@ function capped_overlaps(sys::RigidSystem, ff::SiteForceField, k::Int)
             found && break
         end
         if found
-            n += 1; usum += ucap
+            n += 1; usum += _canonical_ucap(sys, ff, k, j, ucap)
         end
     end
     return n, usum
@@ -1853,6 +2454,7 @@ function rigid_ekmc_step!(ek::RigidEKMCState, sys::RigidSystem, ff::SiteForceFie
     update_rigid_ekmc_after_move!(ek, sys, ff, k)
     ek.events += 1
     if ek.debug_check_every > 0 && ek.events % ek.debug_check_every == 0
+        sys.cells === nothing || (nb = cells_check(sys.cells, sys)) == 0 || @warn "cell list not current" nb
         phi_saved = copy(ek.phi); R_saved = ek.R; W_saved = ekmc_virial(ek)
         rebuild_rigid_ekmc!(ek, sys, ff)
         err = maximum(abs.(phi_saved .- ek.phi))
@@ -1971,14 +2573,25 @@ function ratio_jackknife_stderr(b::TimeWeightedBlockAverager; f=identity)
     θ̄ = sum(θ) / n
     return sqrt((n - 1) / n * sum((θk - θ̄)^2 for θk in θ))
 end
-function mean(b::TimeWeightedBlockAverager)
+"""
+    mean(b::TimeWeightedBlockAverager) = ratio_mean(b);  stderr(b) = ratio_jackknife_stderr(b)
+
+The kMC time average over the whole run, Σ_k X_k / Σ_k T_k, and its jackknife error. Until 2026-10-22 these were
+the equal-weight mean of the block ratios and its standard error, which is biased when the block times T_k differ:
+in relocation-dominated liquid ethanol T_k spans ~47 decades and the equal-weight mean of U was 1.2 kJ/mol high
+(JOURNAL 2026-10-21, 222217). For equal block times (MC samples, dt = 1) both definitions coincide. The old
+estimator is kept as `block_ratio_mean` / `block_ratio_stderr` for diagnostics only.
+"""
+mean(b::TimeWeightedBlockAverager) = ratio_mean(b)
+stderr(b::TimeWeightedBlockAverager) = ratio_jackknife_stderr(b)
+function block_ratio_mean(b::TimeWeightedBlockAverager)
     isempty(b.block_means) && return b.sum_t > 0 ? b.sum_x / b.sum_t : NaN
     return sum(b.block_means) / length(b.block_means)
 end
-function stderr(b::TimeWeightedBlockAverager)
+function block_ratio_stderr(b::TimeWeightedBlockAverager)
     n = length(b.block_means)
     n < 2 && return NaN
-    m = mean(b)
+    m = block_ratio_mean(b)
     return sqrt(sum((x - m)^2 for x in b.block_means) / (n - 1) / n)
 end
 
@@ -2083,6 +2696,14 @@ mutable struct RigidEKMCRun
     bar::Union{Nothing,BennettAccumulator}
     bar_members::Vector{Int}
     ladder::Union{Nothing,CouplingLadder}
+    mc_local_radius::Float64
+    lmoves::Union{Nothing,LocalMoves}
+    slmoves::Union{Nothing,SolventLocalMoves}
+    # optional diagnostic (production, ladder runs): time-weighted histograms of dihedrals of the fractional molecule per rung,
+    # dih_hist[k][d][b] = kMC time at rung k with dihedral d (atoms dih_atoms[d], body frame) in bin b of DIH_BINS over (−π, π]
+    dih_atoms::Vector{NTuple{4,Int}}
+    dih_hist::Vector{Vector{Vector{Float64}}}
+    dih_mol::Int                        # without a ladder: the molecule whose dihedrals are tracked (one histogram, k = 1)
 end
 
 """
@@ -2091,6 +2712,7 @@ end
 Validate the options of `run_rigid_ekmc!` (same keywords) and build the run state at event 0.
 """
 function init_rigid_ekmc_run(sys::RigidSystem, ff::SiteForceField; events::Int,
+                         track_dihedrals::Vector{NTuple{4,Int}}=NTuple{4,Int}[], track_molecule::Int=0,
                          Pext::Union{Nothing,Float64}=nothing, max_dV::Float64=0.0,
                          vol_every_sweeps::Int=10, sample_every::Int=10, block_events::Int=1000,
                          debug_check_every::Int=0, adapt_dV_moves::Int=0, adapt_dV_window::Int=100,
@@ -2103,13 +2725,25 @@ function init_rigid_ekmc_run(sys::RigidSystem, ff::SiteForceField; events::Int,
                          bar_species::Int=0, ladder_solute::Int=0, ladder_lambda::Vector{Float64}=LADDER_LAMBDA_DEFAULT,
                          ladder_nu::Float64=NaN, ladder_eta::Union{Nothing,Vector{Float64}}=nothing, ladder_wl_events::Int=0,
                          ladder_wl_fmin::Float64=1e-3, ladder_wl_flat::Float64=0.8, ladder_eta_ramp::Float64=0.0,
-                         ladder_solute_rate_frac::Float64=0.1)
+                         ladder_solute_rate_frac::Float64=0.1, ladder_adapt_blocks::Bool=false, ladder_adapt_damp::Float64=1.0, ladder_wl_1t::Bool=false, ladder_relabel_nu::Float64=0.0,
+                         mc_local_radius::Float64=0.0, ladder_jump::Bool=false, ladder_jump_nu::Float64=NaN,
+                         ladder_jump_max::Int=0, ladder_local::Bool=false, local_kinds::Vector{Int}=Int[],
+                         local_a::Float64=NaN, local_θ::Float64=NaN, local_nu::Float64=NaN, local_nuD::Float64=NaN,
+                         local_internal::Bool=false, local_site_a::Float64=0.03, local_φ::Float64=NaN,
+                         local_solvent::Bool=false, solvent_kinds::Vector{Int}=Int[], solvent_a::Float64=NaN,
+                         solvent_θ::Float64=NaN, solvent_nu::Float64=NaN, solvent_nuD::Float64=NaN,
+                         neighbor_cells::Bool=false, solvent_flexible::Bool=false, solvent_site_a::Float64=NaN,
+                         solvent_φ::Float64=NaN, device::Symbol=:none, device_precision::Symbol=:double)
+    _require_recip(sys, ff, "run_rigid_ekmc!")
+    Pext === nothing || sys.dev === nothing ||
+        error("run_rigid_ekmc!: device pair rows (attach_device_pairs!) are NVT only")
     N = sys.n_mol
     λ = mc_kernel_rate
     flex_mols = [i for i in 1:N if isflexible(sys.templates[sys.tmpl[i]])]
     if !isempty(flex_mols)
         reservoirs === nothing && error("run_rigid_ekmc!: flexible molecules need `reservoirs` (one ConformerReservoir per flexible template)")
-        λ > 0.0 && error("run_rigid_ekmc!: the MC-kernel hybrid is not implemented for flexible molecules (use λ = 0)")
+        # the MC kernel moves flexible molecules as rigid bodies (intramolecular energy unchanged, so the Metropolis
+        # acceptance on the intermolecular ΔU is exact); conformations are resampled at relocations/recouplings as in stock eKMC
         for i in flex_mols
             reservoirs[sys.tmpl[i]] === nothing && error("run_rigid_ekmc!: no reservoir for template $(sys.tmpl[i])")
         end
@@ -2125,6 +2759,7 @@ function init_rigid_ekmc_run(sys::RigidSystem, ff::SiteForceField; events::Int,
     reg_n = 0; reg_V = 0.0; reg_P = 0.0; reg_VV = 0.0; reg_VP = 0.0
     p_part_sum = 0.0; p_part_t = 0.0
     rate_scale = species_rate_scale === nothing ? nothing : [species_rate_scale[sys.tmpl[i]] for i in 1:N]
+    neighbor_cells && attach_cells!(sys, ff)          # molecular cell list for the real-space rows (MolCells.jl)
     ek = init_rigid_ekmc(sys, ff; debug_check_every=debug_check_every, rate_scale=rate_scale)
     # with a coupling ladder the standard observables are read at the coupled rung only: ≈ 1/K of the kMC TIME when η is
     # flat, but far fewer EVENTS (events crowd into the burst states of the soft rungs; dimer test: 0.6 % of the events at
@@ -2160,16 +2795,79 @@ function init_rigid_ekmc_run(sys::RigidSystem, ff::SiteForceField; events::Int,
     if ladder_solute > 0
         1 <= ladder_solute <= N || error("run_rigid_ekmc!: ladder_solute out of range")
         Pext === nothing || error("run_rigid_ekmc!: the coupling ladder is NVT only")
-        λ == 0.0 || error("run_rigid_ekmc!: the coupling ladder is not implemented with the MC-kernel hybrid")
         overlap_fast_path && error("run_rigid_ekmc!: the coupling ladder is not implemented with the overlap fast path")
         isfinite(ladder_nu) || error("run_rigid_ekmc!: ladder_nu (hop attempt frequency) is required")
         # initial weights: given η, or the linear ramp η_k = λ_k·βμ_guess (flat if F(λ) were linear; Wang–Landau refines)
         η0 = ladder_eta !== nothing ? ladder_eta : ladder_eta_ramp .* ladder_lambda
         ladder = CouplingLadder(ladder_solute, ladder_lambda, block_events; η=η0, ν=ladder_nu, wl_events=ladder_wl_events,
                                 wl_fmin=ladder_wl_fmin, wl_flat=ladder_wl_flat,
-                                csol=solute_rate_scale(ladder_lambda, ladder_nu, ladder_eta_ramp; frac=ladder_solute_rate_frac))
+                                csol=solute_rate_scale(ladder_lambda, ladder_nu, ladder_eta_ramp; frac=ladder_solute_rate_frac),
+                                adapt_blocks=ladder_adapt_blocks, adapt_damp=ladder_adapt_damp, wl_1t=ladder_wl_1t, relabel_ν=ladder_relabel_nu,
+                                jump=ladder_jump, jump_ν=isnan(ladder_jump_nu) ? ladder_nu : ladder_jump_nu,
+                                jump_max=ladder_jump_max > 0 ? ladder_jump_max : length(ladder_lambda))
         ek.frac = ladder_solute; ek.lam[ladder_solute] = 1.0
+        ladder_jump && (ek.c[ladder_solute] = ladder.csol[end])     # hub: no relocation at the coupled rung either
+        if ladder_relabel_nu > 0.0                                   # identity relabelling at λ = 1 (CFCMC, `relabel_rate`)
+            bar_species > 0 && error("run_rigid_ekmc!: ladder relabelling is not implemented with the BAR estimator")
+            ladder.relabel_pool = [i for i in 1:N if sys.tmpl[i] == sys.tmpl[ladder_solute]]
+            length(ladder.relabel_pool) > 1 || error("run_rigid_ekmc!: ladder relabelling needs another molecule of the species")
+        end
         rebuild_rigid_ekmc!(ek, sys, ff)
+    end
+    # rejection-free local moves of the fractional molecule (DESIGN §11.2): default slots 3 T + 3 R (+ 2 C if flexible),
+    # step sizes mc_δ / mc_δθ, ν_L = ν_D = ladder_nu unless given
+    lmoves = nothing
+    if ladder_local
+        ladder === nothing && error("run_rigid_ekmc!: ladder_local needs the coupling ladder (ladder_solute)")
+        sflex = isflexible(sys.templates[sys.tmpl[ladder_solute]])
+        kinds = isempty(local_kinds) ? vcat(fill(LM_T, 3), fill(LM_R, 3), sflex ? fill(LM_C, 2) : Int[]) : copy(local_kinds)
+        # local_internal (JOURNAL 80): + 4 single-site slots and, with a rotatable bond, 2 torsion slots
+        if local_internal && isempty(local_kinds)
+            sflex || error("run_rigid_ekmc!: local_internal needs a flexible fractional molecule")
+            append!(kinds, fill(LM_S, 4))
+            isempty(rotatable_bonds(sys.templates[sys.tmpl[ladder_solute]])) || append!(kinds, fill(LM_D, 2))
+        end
+        (!sflex && any(k -> k in (LM_C, LM_S, LM_D), kinds)) && error("run_rigid_ekmc!: conformer/site/torsion slots for a rigid molecule")
+        lmoves = LocalMoves(sys, ladder_solute, length(ladder_lambda); kinds=kinds,
+                            a=isnan(local_a) ? mc_δ : local_a, θmax=isnan(local_θ) ? mc_δθ : local_θ,
+                            ν=isnan(local_nu) ? ladder_nu : local_nu, νD=isnan(local_nuD) ? ladder_nu : local_nuD,
+                            reservoir=sflex ? reservoirs[sys.tmpl[ladder_solute]] : nothing,
+                            site_a=local_site_a, φmax=isnan(local_φ) ? mc_δθ : local_φ)
+    end
+    # rejection-free local moves of every rigid molecule except the fractional one (DESIGN §11.2 stage 2): default slots
+    # 3 T + 3 R, half-widths mc_δ / mc_δθ, ν = solvent_nu (default ladder_nu; required without a ladder), ν_D = ν
+    slmoves = nothing
+    if local_solvent
+        overlap_fast_path && error("run_rigid_ekmc!: solvent L-moves are not implemented with the overlap fast path")
+        νs = isnan(solvent_nu) ? ladder_nu : solvent_nu
+        isfinite(νs) || error("run_rigid_ekmc!: local_solvent needs solvent_nu (or a ladder's ladder_nu)")
+        if solvent_flexible
+            # DESIGN §14: every molecule but the fractional one, flexible ones with single-site and torsion slots. Mixtures of
+            # rigid and flexible movers (e.g. ethanol + SPC/E): the slot list is shared, a rigid mover's LM_S/LM_D slots and the
+            # LM_D slots of a molecule without a rotatable bond are inactive (rate 0, SolventLocalMoves.act)
+            smols = [i for i in 1:N if i != ladder_solute]
+            skinds = if isempty(solvent_kinds)
+                flex = any(i -> isflexible(sys.templates[sys.tmpl[i]]), smols)
+                tors = any(i -> isflexible(sys.templates[sys.tmpl[i]]) && !isempty(rotatable_bonds(sys.templates[sys.tmpl[i]])), smols)
+                vcat(fill(LM_T, 3), fill(LM_R, 3), flex ? fill(LM_S, 4) : Int[], tors ? fill(LM_D, 2) : Int[])
+            else
+                solvent_kinds
+            end
+        else
+            smols = [i for i in 1:N if i != ladder_solute && !isflexible(sys.templates[sys.tmpl[i]])]
+            skinds = isempty(solvent_kinds) ? vcat(fill(LM_T, 3), fill(LM_R, 3)) : solvent_kinds
+        end
+        slmoves = SolventLocalMoves(sys, ff, smols; kinds=skinds,
+                                    a=isnan(solvent_a) ? mc_δ : solvent_a, θmax=isnan(solvent_θ) ? mc_δθ : solvent_θ,
+                                    ν=νs, νD=isnan(solvent_nuD) ? νs : solvent_nuD, frac=ladder_solute,
+                                    site_a=isnan(solvent_site_a) ? local_site_a : solvent_site_a,
+                                    φmax=isnan(solvent_φ) ? mc_δθ : solvent_φ)
+    end
+    if device !== :none                                  # device pair rows (DESIGN §15 G2): rows and solvent candidates
+        Pext === nothing || error("run_rigid_ekmc!: device pair rows are NVT only")
+        np = slmoves === nothing ? 1 : length(slmoves.kinds) * length(slmoves.mols) + 1
+        attach_device_pairs!(sys, ff; backend=device, precision=device_precision, max_poses=max(np, 64))
+        slmoves === nothing || slm_attach_device!(slmoves, sys, ff)
     end
     t_total = 0.0
     # Tan 2017 Appendix 4: during the first `adapt_dV_moves` volume moves, every `adapt_dV_window`
@@ -2193,7 +2891,9 @@ function init_rigid_ekmc_run(sys::RigidSystem, ff::SiteForceField; events::Int,
     next_vol = vol_period
     n_fast = 0; n_reloc = 0; n_bursts = 0
     ev = 0; n_full = 0
-    return RigidEKMCRun(events, Pext, sample_every, burnin_events, tail_route, λ, mc_δ, mc_δθ, species_mu, trace_molecule, overlap_fast_path, reservoirs, flex_mols, vol_period, adapt_dV_moves, adapt_dV_window, vol_pressure, vol_scheme, vol_equil_moves, ek, Uin, acc, acc_npt, ba_U, ba_P, ba_rho, ba_V, ba_RN, ba_Ui, ba_RNV, ba_RNs, nspec, n_spec, sp_sum, trace_phi, trace_dt, win_V, win_t, dV_history, reg_n, vol_moves, next_vol, n_fast, n_reloc, n_bursts, ev, n_full, reg_V, reg_P, reg_VV, reg_VP, p_part_sum, p_part_t, t_total, t_since_vol, max_dV_current, bar_species, bar, bar_members, ladder)
+    return RigidEKMCRun(events, Pext, sample_every, burnin_events, tail_route, λ, mc_δ, mc_δθ, species_mu, trace_molecule, overlap_fast_path, reservoirs, flex_mols, vol_period, adapt_dV_moves, adapt_dV_window, vol_pressure, vol_scheme, vol_equil_moves, ek, Uin, acc, acc_npt, ba_U, ba_P, ba_rho, ba_V, ba_RN, ba_Ui, ba_RNV, ba_RNs, nspec, n_spec, sp_sum, trace_phi, trace_dt, win_V, win_t, dV_history, reg_n, vol_moves, next_vol, n_fast, n_reloc, n_bursts, ev, n_full, reg_V, reg_P, reg_VV, reg_VP, p_part_sum, p_part_t, t_total, t_since_vol, max_dV_current, bar_species, bar, bar_members, ladder, mc_local_radius, lmoves, slmoves,
+                        track_dihedrals, [[zeros(DIH_BINS) for _ in track_dihedrals] for _ in 1:(ladder === nothing ? (track_molecule > 0 ? 1 : 0) : nrungs(ladder))],
+                        ladder === nothing ? track_molecule : 0)
 end
 
 """
@@ -2265,19 +2965,26 @@ function advance_rigid_ekmc!(r::RigidEKMCRun, sys::RigidSystem, ff::SiteForceFie
     t_since_vol = r.t_since_vol
     max_dV_current = r.max_dV_current
     bar_species = r.bar_species; bar = r.bar; bar_members = r.bar_members
-    ladder = r.ladder
+    ladder = r.ladder; mc_local_radius = r.mc_local_radius; lmoves = r.lmoves; slmoves = r.slmoves
     stop = min(until, events)
     while ev < stop
         (ev & 4095 == 0) && time() > deadline && break
         ev += 1; n_full += 1          # n_full counts the states that get a full update (sampling stride for U, P)
         # weight of the current configuration: draw its Δt here and reuse it in the step
         R = ek.R                       # relocation rate Σ exp(βu_i) (the μ observable)
-        w_up = 0.0; w_dn = 0.0
-        ladder === nothing || ((w_up, w_dn) = hop_rates(ladder, sys.β, ek.frac_u))
-        Rtot = R + λ + w_up + w_dn     # total event rate incl. the MC-kernel event and the rung hops
+        w_up = 0.0; w_dn = 0.0; w_hub = 0.0; w_rl = 0.0; w_loc = 0.0; w_ref = 0.0
+        ladder === nothing || ((w_up, w_dn) = hop_rates(ladder, sys.β, ek.frac_u); w_hub = hub_rate(ladder, sys.β, ek.frac_u); w_rl = relabel_rate(ladder))
+        if lmoves !== nothing && ek.lam[lmoves.mol] > 0.0     # L-moves and the refresh of their candidates (λ > 0 only)
+            w_loc = lm_total_rate!(lmoves, sys, ff, sys.β, ek.lam[lmoves.mol], ek.frac_u); w_ref = lmoves.νD
+        end
+        w_sl = 0.0; w_slref = 0.0
+        if slmoves !== nothing                                # solvent L-moves and their refreshes
+            w_sl = slm_total_rate!(slmoves, ek, sys.β); w_slref = length(slmoves.mols) * slmoves.νD
+        end
+        Rtot = R + λ + w_up + w_dn + w_hub + w_rl + w_loc + w_ref + w_sl + w_slref   # total event rate incl. the MC-kernel event, the rung hops, the λ = 0 hub jumps and the L-moves
         # with a ladder the standard observables are read at the fully coupled rung only, after η is frozen
-        coupled_now = ladder === nothing || (coupled(ladder) && !adapting(ladder))
-        ladder_prod = ladder !== nothing && !adapting(ladder) && ev > burnin_events
+        coupled_now = ladder === nothing || (coupled(ladder) && ladder_production(ladder))
+        ladder_prod = ladder !== nothing && ladder_production(ladder) && ev > burnin_events
         u = rand(sys.rng); u = max(eps(Float64), min(u, 1.0 - eps(Float64)))
         dt = log(1 / u) / Rtot
         V = sys.L^3
@@ -2286,6 +2993,13 @@ function advance_rigid_ekmc!(r::RigidEKMCRun, sys::RigidSystem, ff::SiteForceFie
             p_part_sum += pressure(sys, ff, ekmc_virial(ek); tail=tail_route) * dt; p_part_t += dt
         end
         ladder_prod && ladder_time!(ladder, sys.β * ek.frac_u, dt)
+        if !isempty(r.dih_atoms) && (ladder_prod || (r.dih_mol > 0 && ev > burnin_events))
+            Bf = sys.body[ladder === nothing ? r.dih_mol : ladder.solute]; kk = ladder === nothing ? 1 : ladder.k
+            @inbounds for (d, (a1, a2, a3, a4)) in enumerate(r.dih_atoms)
+                φd = dihedral_angle(Bf, a1, a2, a3, a4)
+                r.dih_hist[kk][d][clamp(floor(Int, (φd + π) / (2π) * DIH_BINS) + 1, 1, DIH_BINS)] += dt
+            end
+        end
         k_before = ladder === nothing ? 0 : ladder.k           # rung occupied during dt (for Wang–Landau)
         if ev > burnin_events && coupled_now
             if bar !== nothing
@@ -2296,6 +3010,7 @@ function advance_rigid_ekmc!(r::RigidEKMCRun, sys::RigidSystem, ff::SiteForceFie
             end
             if n_full % sample_every == 0
                 Up = 0.5 * sum(ek.phi)
+                !_has_recip(sys, ff) || (Up += 0.5 * _image_energy_sum(ek, sys))   # e_i counted once, not halved
                 push!(ba_U, (Up + lrc_energy(sys, ff)) / N, dt)
                 push!(ba_P, pressure(sys, ff, ekmc_virial(ek); tail=tail_route), dt)
                 push!(ba_rho, N / V, dt)
@@ -2310,7 +3025,7 @@ function advance_rigid_ekmc!(r::RigidEKMCRun, sys::RigidSystem, ff::SiteForceFie
             if species_mu
                 fill!(sp_sum, 0.0)
                 @inbounds for i in 1:N
-                    sp_sum[sys.tmpl[i]] += ek.m[i] / ek.c[i]      # exp(βu_i), scale removed
+                    sp_sum[sys.tmpl[i]] += ek.c[i] > 0.0 ? ek.m[i] / ek.c[i] : _mobility(sys.β, ek.phi[i])   # exp(βu_i), scale removed (c = 0: hub ladder)
                 end
                 for s in 1:nspec
                     n_spec[s] > 0 && push!(ba_RNs[s], sp_sum[s] / n_spec[s], dt)
@@ -2322,9 +3037,15 @@ function advance_rigid_ekmc!(r::RigidEKMCRun, sys::RigidSystem, ff::SiteForceFie
         end
         # the event: MC-kernel sweep with probability λ/Rtot, a rung hop with (w_up + w_dn)/Rtot, otherwise a relocation
         # (a random number is drawn only when there is a non-relocation event type, so the stock stream is unchanged)
-        ξev = (λ > 0.0 || ladder !== nothing) ? rand(sys.rng) * Rtot : Inf
+        ξev = (λ > 0.0 || ladder !== nothing || slmoves !== nothing) ? rand(sys.rng) * Rtot : Inf
         if λ > 0.0 && ξev < λ
-            ekmc_mc_sweep!(ek, sys, ff, mc_δ, mc_δθ)
+            if mc_local_radius > 0.0 && ek.frac > 0
+                ekmc_mc_sweep_local!(ek, sys, ff, mc_δ, mc_δθ, mc_local_radius)
+            else
+                ekmc_mc_sweep!(ek, sys, ff, mc_δ, mc_δθ)
+            end
+            lmoves === nothing || (lmoves.stale = true)
+            slmoves === nothing || slm_rebuild_all!(slmoves, sys, ff)
         elseif ladder !== nothing && ξev < λ + w_up + w_dn
             up = ξev < λ + w_up
             knew = up ? ladder.k + 1 : ladder.k - 1
@@ -2338,6 +3059,8 @@ function advance_rigid_ekmc!(r::RigidEKMCRun, sys::RigidSystem, ff::SiteForceFie
                 ek.lam[sfr] = ladder.λ[knew]; ek.c[sfr] = ladder.csol[knew]
                 update_rigid_ekmc_after_move!(ek, sys, ff, sfr)
                 sflex && (Uin[sfr] = flex_intra_energy(sys.templates[sys.tmpl[sfr]], ff, sys.body[sfr]))
+                lmoves === nothing || (lmoves.stale = true)
+                slmoves === nothing || slm_moved!(slmoves, sys, ff, sfr)
                 ladder.n_recouple += 1
                 ladder_prod && ladder_landing!(ladder, sys.β * ek.frac_u)     # a λ = 0 sample of βu_s (jump-chain identity)
             else
@@ -2347,6 +3070,69 @@ function advance_rigid_ekmc!(r::RigidEKMCRun, sys::RigidSystem, ff::SiteForceFie
             end
             ladder.k = knew
             ladder_prod && (ladder.n_hop[knew] += 1)
+        elseif ladder !== nothing && ξev < λ + w_up + w_dn + w_hub
+            # λ = 0 hub (JOURNAL entry 56): from rung 1 recouple directly at rung m ≥ 3 with a uniform pose; from rung m ≥ 3 decouple
+            sfr = ladder.solute
+            if ladder.k == 1
+                knew = hub_target(ladder, sys.rng)
+                L = sys.L
+                sflex = isflexible(sys.templates[sys.tmpl[sfr]])
+                sflex && _set_body!(sys, sfr, draw_conformer(reservoirs[sys.tmpl[sfr]], sys.rng))
+                set_molecule!(sys, sfr, MVector{3,Float64}(rand(sys.rng) * L, rand(sys.rng) * L, rand(sys.rng) * L),
+                              uniform_random_quaternion(sys.rng))
+                ek.lam[sfr] = ladder.λ[knew]; ek.c[sfr] = ladder.csol[knew]
+                update_rigid_ekmc_after_move!(ek, sys, ff, sfr)
+                sflex && (Uin[sfr] = flex_intra_energy(sys.templates[sys.tmpl[sfr]], ff, sys.body[sfr]))
+                lmoves === nothing || (lmoves.stale = true)
+                slmoves === nothing || slm_moved!(slmoves, sys, ff, sfr)
+                ladder.n_recouple += 1
+                ladder_prod && ladder_landing!(ladder, sys.β * ek.frac_u)     # uniform pose: a λ = 0 sample of βu_s
+            else
+                knew = 1
+                ek.c[sfr] = ladder.csol[1]
+                set_fractional_coupling!(ek, sys.β, 0.0)
+                ladder.n_decouple += 1
+            end
+            ladder.k = knew
+            ladder_prod && (ladder.n_jump[knew] += 1)
+        elseif ladder !== nothing && ξev < λ + w_up + w_dn + w_hub + w_rl
+            # identity relabelling at λ = 1 (CFCMC, `relabel_rate`): s becomes whole, a uniform other molecule j of its
+            # species becomes fractional; no pose or energy changes, the candidate sets of s and j are redrawn
+            sfr = ladder.solute; pool = ladder.relabel_pool
+            j = sfr
+            while j == sfr; j = pool[rand(sys.rng, eachindex(pool))]; end
+            ekmc_relabel_fractional!(ek, sys.β, sfr, j)
+            ladder.solute = j
+            if lmoves !== nothing
+                lmoves.mol = j
+                lm_refresh!(lmoves, sys, isflexible(sys.templates[sys.tmpl[j]]) ? reservoirs[sys.tmpl[j]] : nothing)
+            end
+            slmoves === nothing || slm_relabel!(slmoves, sys, ff, sfr, j)
+            ladder.n_relabel += 1
+            ladder_prod && ladder_pose_moved!(ladder)
+        elseif lmoves !== nothing && ξev < λ + w_up + w_dn + w_hub + w_rl + w_loc
+            # L-move of the fractional molecule (DESIGN §11.2): slot chosen ∝ its rate, inverse stored in the slot
+            sfr = lmoves.mol
+            jfired = lm_fire!(lmoves, sys, ff, ek, ξev - (λ + w_up + w_dn + w_hub + w_rl))
+            lmoves.kinds[jfired] in (LM_C, LM_S, LM_D) && (Uin[sfr] = flex_intra_energy(sys.templates[sys.tmpl[sfr]], ff, sys.body[sfr]))
+            slmoves === nothing || slm_moved!(slmoves, sys, ff, sfr)
+            if ladder_prod
+                lmoves.n_move_rung[ladder.k] += 1
+                ladder_pose_moved!(ladder)
+            end
+        elseif lmoves !== nothing && ξev < λ + w_up + w_dn + w_hub + w_rl + w_loc + w_ref
+            sfr = lmoves.mol
+            lm_refresh!(lmoves, sys, isflexible(sys.templates[sys.tmpl[sfr]]) ? reservoirs[sys.tmpl[sfr]] : nothing)
+        elseif slmoves !== nothing && ξev < λ + w_up + w_dn + w_hub + w_rl + w_loc + w_ref + w_sl
+            # solvent L-move (DESIGN §11.2 stage 2)
+            i_mv = slm_fire!(slmoves, sys, ff, ek, ξev - (λ + w_up + w_dn + w_hub + w_rl + w_loc + w_ref))
+            # a site or torsion slot changed the mover's conformation: keep the U_intra observable current
+            isflexible(sys.templates[sys.tmpl[i_mv]]) && (Uin[i_mv] = flex_intra_energy(sys.templates[sys.tmpl[i_mv]], ff, sys.body[i_mv]))
+            if lmoves !== nothing
+                ek.lam[lmoves.mol] > 0.0 ? lm_molecule_moved!(lmoves, sys, ff, i_mv) : (lmoves.stale = true)
+            end
+        elseif slmoves !== nothing && ξev < λ + w_up + w_dn + w_hub + w_rl + w_loc + w_ref + w_sl + w_slref
+            slm_refresh!(slmoves, sys, ff)
         else
             k = select_by_mobility(ek, sys.rng)
             L = sys.L
@@ -2390,18 +3176,49 @@ function advance_rigid_ekmc!(r::RigidEKMCRun, sys::RigidSystem, ff::SiteForceFie
             # landing energy u′_k: a Widom insertion sample into the (N−1)-system (jump-chain identity, DESIGN §10.3)
             bar !== nothing && ev > burnin_events && coupled_now && sys.tmpl[k] == bar_species && push_landing!(bar, sys.β * ek.phi[k])
             kflex && (Uin[k] = flex_intra_energy(sys.templates[sys.tmpl[k]], ff, sys.body[k]))
+            slmoves === nothing || slm_moved!(slmoves, sys, ff, k)
+            if lmoves !== nothing
+                if k == lmoves.mol
+                    lmoves.stale = true
+                    ladder_prod && ladder_pose_moved!(ladder)
+                elseif ek.lam[lmoves.mol] > 0.0
+                    lm_molecule_moved!(lmoves, sys, ff, k)
+                else
+                    lmoves.stale = true                     # λ = 0: rebuild at the next recoupling instead
+                end
+            end
             n_reloc += 1
         end
         ek.events += 1
         t_total += dt
         t_since_vol += dt
         ladder !== nothing && adapting(ladder) && wl_update!(ladder, ev, dt, k_before)
+        if _has_recip(sys, ff) && sys.recip.precision === :mixed && ek.events % RECIP_RESYNC_EVENTS == 0
+            # mixed precision (GROMACS convention): exact Float64 rebuild removes the single-precision increment drift
+            rebuild_rigid_ekmc!(ek, sys, ff)
+            lmoves === nothing || (lmoves.stale = true)
+            slmoves === nothing || slm_rebuild_all!(slmoves, sys, ff)
+        end
         if ek.debug_check_every > 0 && ek.events % ek.debug_check_every == 0
+            sys.cells === nothing || (nb = cells_check(sys.cells, sys)) == 0 || @warn "cell list not current" nb
             phi_saved = copy(ek.phi); R_saved = ek.R; W_saved = ekmc_virial(ek)
             rebuild_rigid_ekmc!(ek, sys, ff)
-            (maximum(abs.(phi_saved .- ek.phi)) > 1e-8 || abs(R_saved - ek.R) / ek.R > 1e-8 ||
-             abs(W_saved - ekmc_virial(ek)) > 1e-8 * max(1.0, abs(W_saved))) &&
-                @warn "rigid eKMC bookkeeping drift" maximum(abs.(phi_saved .- ek.phi)) abs(R_saved - ek.R) / ek.R
+            # with :mixed reciprocal-space precision the single-precision increments drift by design (removed by the
+            # rebuild just made): the drift is reported as information, not as a bookkeeping error
+            mixed = _has_recip(sys, ff) && sys.recip.precision === :mixed
+            dφ = maximum(abs.(phi_saved .- ek.phi)); dR = abs(R_saved - ek.R) / ek.R
+            if dφ > 1e-8 || dR > 1e-8 || abs(W_saved - ekmc_virial(ek)) > 1e-8 * max(1.0, abs(W_saved))
+                mixed ? (@info "rigid eKMC mixed-precision drift (resynchronised)" dφ dR) : (@warn "rigid eKMC bookkeeping drift" dφ dR)
+            end
+            if lmoves !== nothing && !lmoves.stale
+                cu = copy(lmoves.cand_u); lm_rebuild!(lmoves, sys, ff)
+                dc = maximum(abs.(cu .- lmoves.cand_u))
+                dc > 1e-8 && (mixed ? (@info "L-move mixed-precision drift (resynchronised)" dc) : (@warn "L-move candidate energy drift" dc))
+            end
+            if slmoves !== nothing
+                d = slm_check!(slmoves, sys, ff)
+                d > 1e-8 && (mixed ? (@info "solvent L-move mixed-precision drift (resynchronised)" d) : (@warn "solvent L-move candidate energy drift" d))
+            end
         end
         if Pext !== nothing && ev >= next_vol
             next_vol += vol_period
@@ -2429,6 +3246,8 @@ function advance_rigid_ekmc!(r::RigidEKMCRun, sys::RigidSystem, ff::SiteForceFie
             else
                 rigid_ekmc_volume_move!(ek, sys, ff, Pext, max_dV_current; p=p_cmp)
             end
+            # the COM rescaling changes every pair distance: all stored candidate energies are stale
+            slmoves === nothing || slm_rebuild_all!(slmoves, sys, ff)
             p_part_sum = 0.0; p_part_t = 0.0
             vol_moves += 1
         end
@@ -2483,7 +3302,7 @@ function rigid_ekmc_results(r::RigidEKMCRun)
             t_total=t_total, ek=ek, vol_moves=vol_moves, max_dV=max_dV_current, dV_history=dV_history,
             mc_events=ek.mc_events, mc_acceptance=ek.mc_trials > 0 ? ek.mc_accepted / ek.mc_trials : NaN,
             RN_species=ba_RNs, trace_phi=trace_phi, trace_dt=trace_dt,
-            fast_events=n_fast, bursts=n_bursts, relocations=n_reloc, U_intra=ba_Ui, bar=r.bar, ladder=r.ladder)
+            fast_events=n_fast, bursts=n_bursts, relocations=n_reloc, U_intra=ba_Ui, bar=r.bar, ladder=r.ladder, lmoves=r.lmoves, slmoves=r.slmoves)
 end
 
 """
@@ -2552,6 +3371,35 @@ rungs `ladder_lambda` (0 … 1), hop frequency `ladder_nu` (required; of the ord
 Wang–Landau over the first `ladder_wl_events` events (`ladder_wl_fmin`, `ladder_wl_flat`); NVT, λ = 0, no fast path.
 U, P, R/N, species μ and `bar` are then accumulated at the fully coupled rung only after η is frozen; the ladder's own
 accumulators give `ladder_mu_occupancy` and `ladder_mu_mbar`; `ladder_summary` reports times per rung and hops.
+`ladder_jump=true` adds the λ = 0 hub (direct jumps rung 1 ↔ m ≥ 3, attempt frequency `ladder_jump_nu`, default
+`ladder_nu`) and stops relocating the fractional molecule at rungs ≥ 3 (JOURNAL entry 56, `hub_rate`).
+`ladder_adapt_blocks=true` re-flattens η at every production block boundary from the previous block's rung times (the
+occupancy estimator uses the η in force in each block; MBAR is η-independent) — for solvents where WL cannot converge
+within its budget (water, JOURNAL entry 45).
+`ladder_wl_1t=true` uses the 1/t Wang–Landau of Belardinelli & Pereyra (Phys. Rev. E 75 (2007) 046701) instead of
+halving-and-freeze: η keeps adapting (f = 1/t) through production, which starts at the switch to 1/t (forced at
+`ladder_wl_events`; `CouplingLadder`, `_wl_update_1t!`).
+`ladder_relabel_nu=ν_r > 0` adds the CFCMC identity relabelling at λ = 1 (Shi & Maginn 2007; `relabel_rate`): at rate ν_r the
+fractional molecule becomes whole and a uniformly drawn other molecule of its species becomes fractional (no energy
+change; exact). Not with BAR.
+`ladder_jump_max=m` limits the hub to rungs 3…m (both directions). `ladder_local=true` adds rejection-free local moves of the
+fractional molecule at every rung with λ > 0 (`LocalMoves`, DESIGN §11.2): `local_kinds` slots (default 3 translations,
+3 rotations, 2 conformer swaps if flexible), half-widths `local_a` (default `mc_δ`) and `local_θ` (default `mc_δθ`),
+per-candidate prefactor `local_nu` and refresh rate `local_nuD` (both default `ladder_nu`); `local_internal=true` (flexible
+fractional molecule, JOURNAL 80) adds 4 single-site slots (LM_S, half-width `local_site_a`, default 0.03 as the MC-stage site
+move) and, if the molecule has a rotatable bond, 2 torsion slots (LM_D, half-angle `local_φ`, default `mc_δθ`), whose rates
+carry ΔU_intra unscaled by λ; counters in `lmoves`,
+residence diagnostics (`res_frac`, `pose_frac`) in `ladder_summary`. `local_solvent=true` gives every rigid molecule other than
+the fractional one rejection-free local moves (`SolventLocalMoves`, DESIGN §11.2 stage 2): slots `solvent_kinds` (default 3
+translations + 3 rotations), half-widths `solvent_a`/`solvent_θ` (default `mc_δ`/`mc_δθ`), per-candidate prefactor `solvent_nu`
+(default `ladder_nu`; required without a ladder) and per-molecule refresh rate `solvent_nuD` (default `solvent_nu`). In NPT every
+volume move is followed by a full rebuild of the candidate energies.
+`solvent_flexible=true` (with `local_solvent`) makes every molecule but the fractional one a mover, flexible molecules with
+single-site and torsion slots (DESIGN §14; default 3 T + 3 R + 4 S + 2 D, half-widths `solvent_site_a` (default
+`local_site_a`) and `solvent_φ` (default `mc_δθ`)); rigid movers in a mixture keep only their T/R slots, molecules without a
+rotatable bond no torsion slots (inactive slots have rate 0).
+`neighbor_cells=true` evaluates the real-space rows (events, candidates) with a molecular cell list (`MolCells`); the rows are
+identical to the all-pairs ones, the rebuilds stay all-pairs.
 """
 function run_rigid_ekmc!(sys::RigidSystem, ff::SiteForceField; events::Int,
                          Pext::Union{Nothing,Float64}=nothing, max_dV::Float64=0.0,
@@ -2566,7 +3414,15 @@ function run_rigid_ekmc!(sys::RigidSystem, ff::SiteForceField; events::Int,
                          bar_species::Int=0, ladder_solute::Int=0, ladder_lambda::Vector{Float64}=LADDER_LAMBDA_DEFAULT,
                          ladder_nu::Float64=NaN, ladder_eta::Union{Nothing,Vector{Float64}}=nothing, ladder_wl_events::Int=0,
                          ladder_wl_fmin::Float64=1e-3, ladder_wl_flat::Float64=0.8, ladder_eta_ramp::Float64=0.0,
-                         ladder_solute_rate_frac::Float64=0.1)
+                         ladder_solute_rate_frac::Float64=0.1, ladder_adapt_blocks::Bool=false, ladder_adapt_damp::Float64=1.0, ladder_wl_1t::Bool=false, ladder_relabel_nu::Float64=0.0,
+                         mc_local_radius::Float64=0.0, ladder_jump::Bool=false, ladder_jump_nu::Float64=NaN,
+                         ladder_jump_max::Int=0, ladder_local::Bool=false, local_kinds::Vector{Int}=Int[],
+                         local_a::Float64=NaN, local_θ::Float64=NaN, local_nu::Float64=NaN, local_nuD::Float64=NaN,
+                         local_internal::Bool=false, local_site_a::Float64=0.03, local_φ::Float64=NaN,
+                         local_solvent::Bool=false, solvent_kinds::Vector{Int}=Int[], solvent_a::Float64=NaN,
+                         solvent_θ::Float64=NaN, solvent_nu::Float64=NaN, solvent_nuD::Float64=NaN,
+                         neighbor_cells::Bool=false, solvent_flexible::Bool=false, solvent_site_a::Float64=NaN,
+                         solvent_φ::Float64=NaN)
     r = init_rigid_ekmc_run(sys, ff; events=events, Pext=Pext, max_dV=max_dV, vol_every_sweeps=vol_every_sweeps,
                             sample_every=sample_every, block_events=block_events, debug_check_every=debug_check_every,
                             adapt_dV_moves=adapt_dV_moves, adapt_dV_window=adapt_dV_window, vol_pressure=vol_pressure,
@@ -2576,7 +3432,15 @@ function run_rigid_ekmc!(sys::RigidSystem, ff::SiteForceField; events::Int,
                             species_rate_scale=species_rate_scale, overlap_fast_path=overlap_fast_path, reservoirs=reservoirs,
                             bar_species=bar_species, ladder_solute=ladder_solute, ladder_lambda=ladder_lambda, ladder_nu=ladder_nu,
                             ladder_eta=ladder_eta, ladder_wl_events=ladder_wl_events, ladder_wl_fmin=ladder_wl_fmin, ladder_wl_flat=ladder_wl_flat,
-                            ladder_eta_ramp=ladder_eta_ramp, ladder_solute_rate_frac=ladder_solute_rate_frac)
+                            ladder_eta_ramp=ladder_eta_ramp, ladder_solute_rate_frac=ladder_solute_rate_frac,
+                            ladder_adapt_blocks=ladder_adapt_blocks, ladder_adapt_damp=ladder_adapt_damp, ladder_wl_1t=ladder_wl_1t, ladder_relabel_nu=ladder_relabel_nu, mc_local_radius=mc_local_radius,
+                            ladder_jump=ladder_jump, ladder_jump_nu=ladder_jump_nu, ladder_jump_max=ladder_jump_max,
+                            ladder_local=ladder_local, local_kinds=local_kinds, local_a=local_a, local_θ=local_θ,
+                            local_nu=local_nu, local_nuD=local_nuD, local_internal=local_internal, local_site_a=local_site_a,
+                            local_φ=local_φ, local_solvent=local_solvent, solvent_kinds=solvent_kinds,
+                            solvent_a=solvent_a, solvent_θ=solvent_θ, solvent_nu=solvent_nu, solvent_nuD=solvent_nuD,
+                            neighbor_cells=neighbor_cells, solvent_flexible=solvent_flexible,
+                            solvent_site_a=solvent_site_a, solvent_φ=solvent_φ)
     advance_rigid_ekmc!(r, sys, ff)
     return rigid_ekmc_results(r)
 end

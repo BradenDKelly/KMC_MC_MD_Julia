@@ -74,9 +74,8 @@ All three methods support **NVT** (canonical) and **NPT** (isothermal-isobaric) 
 - **EOS comparison**: Validation against Nezbeda-Kolafa and Thol et al. equations of state
 
 #### Potential Models
-- Truncated Lennard-Jones (cutoff at r_c)
+- Truncated Lennard-Jones (cutoff at r_c, optional impulsive pressure correction)
 - Shifted Lennard-Jones (U(r_c) = 0, continuous)
-- Cut-and-shift (with impulsive pressure correction)
 - Long-range corrections (LRC) for truncated potentials
 
 ## Installation

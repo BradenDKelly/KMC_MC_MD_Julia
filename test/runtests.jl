@@ -173,7 +173,12 @@ end
     MolSim.MC.pressure(st_lrc, p_lrc, T)
     
     # Measure allocations with LRC
-    alloc_total_energy_lrc = @allocated MolSim.MC.total_energy(st_lrc, p_lrc)
+    # the LJ pair kernel itself must not allocate; with several threads total_energy runs the threaded loop, whose
+    # task spawning allocates, so the kernel is measured on the serial path and the two paths are compared
+    MolSim.MC.total_pair_energy_serial(st_lrc, p_lrc)
+    alloc_total_energy_lrc = @allocated MolSim.MC.total_pair_energy_serial(st_lrc, p_lrc)
+    @test MolSim.MC.total_energy(st_lrc, p_lrc) ≈ MolSim.MC.total_pair_energy_serial(st_lrc, p_lrc) +
+          (p_lrc.use_lrc ? st_lrc.N * p_lrc.lrc_u_per_particle : 0.0) rtol = 1e-12
     alloc_pressure_lrc = @allocated MolSim.MC.pressure(st_lrc, p_lrc, T)
     
     @test alloc_total_energy_lrc <= 64
@@ -188,7 +193,12 @@ end
     MolSim.MC.pressure(st_no_lrc, p_no_lrc, T_no_lrc)
     
     # Measure allocations without LRC
-    alloc_total_energy_no_lrc = @allocated MolSim.MC.total_energy(st_no_lrc, p_no_lrc)
+    # the LJ pair kernel itself must not allocate; with several threads total_energy runs the threaded loop, whose
+    # task spawning allocates, so the kernel is measured on the serial path and the two paths are compared
+    MolSim.MC.total_pair_energy_serial(st_no_lrc, p_no_lrc)
+    alloc_total_energy_no_lrc = @allocated MolSim.MC.total_pair_energy_serial(st_no_lrc, p_no_lrc)
+    @test MolSim.MC.total_energy(st_no_lrc, p_no_lrc) ≈ MolSim.MC.total_pair_energy_serial(st_no_lrc, p_no_lrc) +
+          (p_no_lrc.use_lrc ? st_no_lrc.N * p_no_lrc.lrc_u_per_particle : 0.0) rtol = 1e-12
     alloc_pressure_no_lrc = @allocated MolSim.MC.pressure(st_no_lrc, p_no_lrc, T_no_lrc)
     
     @test alloc_total_energy_no_lrc <= 64
@@ -250,6 +260,8 @@ include("test_ekmc_energy_consistency.jl")
 include("test_electrostatics_nist.jl")
 
 # Rigid molecules (LJ sites + Wolf charges): identities, detailed balance, MC vs eKMC
+include("test_time_average.jl")
+include("test_statistical_inefficiency.jl")
 include("test_rigid_molecules.jl")
 
 # Intramolecular energies vs GROMACS (flexible molecules, DESIGN §7 T7.0)
@@ -273,10 +285,32 @@ include("test_ekmc_checkpoint.jl")
 # Bennett / landing-Widom estimator from the eKMC jump chain (DESIGN §10.3)
 include("test_bennett.jl")
 
+# Flexible OPLS-AA molecules from GROMACS topologies (ethanol, 1-propanol)
+include("test_opls_itp.jl")
+include("test_random_packing.jl")
+
+# Rejection-free local moves of the fractional molecule and the vacuum eKMC conformer pool (DESIGN §11)
+include("test_local_moves.jl")
+include("test_solvent_local_moves.jl")
+include("test_npt_local_moves.jl")
+
+# Reciprocal-space Ewald inside MC and eKMC (DESIGN §13): NIST energies, incremental = rebuild
+include("test_ewald_ekmc.jl")
+include("test_cells.jl")
+include("test_flexible_solvent.jl")
+include("test_ligpargen.jl")
+include("test_device_pairs.jl")
+include("test_box_images.jl")
+include("test_solutes_gromacs.jl")
+include("test_pme_ekmc.jl")
+include("test_solute_alpha.jl")
+
 # Conditional include for slow tests (long-run ensemble convergence)
 if RUN_SLOW_TESTS
     include("test_pressure_identities_slow.jl")
     include("test_fluctuations_slow.jl")
+    include("test_ewald_ekmc_slow.jl")
+    include("test_flexible_solvent_slow.jl")
 else
     @info "Slow tests skipped. To enable, set environment variable: MOLSIM_SLOW_TESTS=1" *
           "\n  Windows PowerShell: `\$env:MOLSIM_SLOW_TESTS=\"1\"; julia --project -e \"using Pkg; Pkg.test()\"`" *

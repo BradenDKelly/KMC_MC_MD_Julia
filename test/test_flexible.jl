@@ -7,7 +7,7 @@ and the eKMC per-species μ vs Widom insertion of ideal-gas conformers into the 
 exact identities at round-off; statistical comparisons within 3 combined standard errors (fixed seeds).
 """
 
-using Test
+using Test, Random
 using MolSim
 using StaticArrays
 using Random
@@ -37,7 +37,17 @@ vstd(x) = sqrt(sum(abs2, x .- vmean(x)) / (length(x) - 1))
     μvec = X0 * mr.solute.site_q
     @test isapprox(MCm.flex_intra_energy(mr.solute, mr.ff, X0) - MCm.flex_intra_energy(t, m.ff, X0),
                    -mr.ff.rf.k_rf * sum(abs2, μvec); rtol=1e-10)
-    @test_throws ErrorException MCm.flex_intra_energy(mr.solute, MCm.spce_solute_model(:methanol_flex; coulomb=:wolf).ff, X0)
+    # Wolf (JOURNAL 121): the conformation-dependent self + exclusion term equals the flat routines of Electrostatics.jl
+    mw = MCm.spce_solute_model(:methanol_flex; coulomb=:wolf, cutoff=:site)
+    mn = MCm.spce_solute_model(:methanol_flex; coulomb=:none, cutoff=:site)
+    wp = mw.ff.wolf; q = mw.solute.site_q; n = length(q)
+    X1 = X0 .+ 0.03 .* randn(Xoshiro(5), 3, n)                        # a distorted conformation
+    for X in (X0, X1)
+        @test isapprox(MCm.flex_intra_energy(mw.solute, mw.ff, X) - MCm.flex_intra_energy(mn.solute, mn.ff, X),
+                       MCm.wolf_self_energy(q, wp) + MCm.wolf_intra_energy(X, q, ones(Int, n), 1e6, wp); rtol=1e-12)
+    end
+    @test MCm.wolf_molecule_energy(q, X0, wp) ≈ MCm.coulomb_molecule_constant(mw.solute, mw.ff) rtol = 1e-14
+    @test MCm.flex_intra_energy(mw.solute, mw.ff, X1) != MCm.flex_intra_energy(mw.solute, mw.ff, X0)
 end
 
 @testset "Flexible methanol reservoir: ⟨U_intra⟩ and its terms against a 0.2 fs GROMACS vacuum run" begin
@@ -107,7 +117,10 @@ end
                            reservoirs=[nothing, res], δ_site=0.05)
     events = 2_000_000
     @test_throws ErrorException MCm.run_rigid_ekmc!(deepcopy(sys), ff; events=100, block_events=50)                      # needs reservoirs
-    @test_throws ErrorException MCm.run_rigid_ekmc!(deepcopy(sys), ff; events=100, block_events=50, reservoirs=[nothing, res], mc_kernel_rate=1.0)
+    # the MC kernel moves flexible molecules as rigid bodies (allowed since R2c, DESIGN §10.8): it must run and keep U_intra
+    ekh = MCm.run_rigid_ekmc!(deepcopy(sys), ff; events=2000, sample_every=1, block_events=500, reservoirs=[nothing, res], mc_kernel_rate=1.0,
+                              mc_δ=0.15, mc_δθ=0.4, debug_check_every=1000)
+    @test ekh.mc_events > 0 && isfinite(MCm.mean(ekh.U_intra))
     ek = MCm.run_rigid_ekmc!(deepcopy(sys), ff; events=events, sample_every=1, block_events=events ÷ 25, species_mu=true,
                              reservoirs=[nothing, res], debug_check_every=events ÷ 4)
     r2 = ek.RN_species[2]

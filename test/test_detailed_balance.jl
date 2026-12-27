@@ -212,19 +212,19 @@ end
     ΔU = U_new - U_old_real
     
     # For ideal gas limit, ΔU should be small (but not exactly zero due to finite interactions)
-    # The acceptance formula with Pext=0 should be: A = min(1, exp(N*ln(V'/V)))
-    # For small epsV: ln(V'/V) ≈ epsV, so log_acc ≈ N*epsV
+    # The acceptance formula with Pext=0 should be: A = min(1, exp((N+1)*ln(V'/V)))
+    # For small epsV: ln(V'/V) ≈ epsV, so log_acc ≈ (N+1)*epsV
     
     Pext = 0.0
     ΔV = V_new - V_old
-    log_acc_expected = -β * (ΔU + Pext * ΔV) + N * (lnV_new - lnV_old)
+    log_acc_expected = -β * (ΔU + Pext * ΔV) + (N + 1) * (lnV_new - lnV_old)
     
     # Compute actual acceptance log from volume_trial! logic
     # But we can't call volume_trial! without RNG, so verify the formula components
-    log_acc_computed = -β * ΔU + N * (lnV_new - lnV_old)
+    log_acc_computed = -β * ΔU + (N + 1) * (lnV_new - lnV_old)
     
-    # For ideal gas (ΔU ≈ 0), this should be approximately N*epsV
-    log_acc_ideal = N * epsV  # First-order approximation
+    # For ideal gas (ΔU ≈ 0), this should be approximately (N+1)*epsV
+    log_acc_ideal = (N + 1) * epsV  # First-order approximation
     
     # Verify that computed log_acc matches expected formula
     @test abs(log_acc_expected - log_acc_computed) < 1e-10
@@ -232,7 +232,7 @@ end
     # For ideal gas, ΔU should be small
     # At low density and high T, interactions are weak
     # Check that log_acc is dominated by Jacobian term
-    jacobian_term = N * (lnV_new - lnV_old)
+    jacobian_term = (N + 1) * (lnV_new - lnV_old)
     energy_term = -β * ΔU
     
     # Jacobian term should dominate for ideal gas

@@ -48,11 +48,18 @@ end
         ("NPT volume moves with ΔV adaptation", rigid,
          (; events=events, sample_every=2, block_events=1000, Pext=1.0, max_dV=1.0, vol_every_sweeps=5,
             adapt_dV_moves=50, adapt_dV_window=10, vol_equil_moves=20)),
+        ("NPT volume moves with solvent local moves", rigid,
+         (; events=events, sample_every=2, block_events=1000, Pext=1.0, max_dV=1.0, vol_every_sweeps=5, vol_equil_moves=20,
+            local_solvent=true, solvent_nu=1.0, mc_δ=0.15, mc_δθ=0.4, debug_check_every=7000)),
         ("MC-kernel hybrid", rigid,
          (; events=events, sample_every=2, block_events=1000, mc_kernel_rate=5.0, mc_δ=0.15, mc_δθ=0.4)),
         ("coupling ladder with Wang–Landau", flex,
          (; events=events, sample_every=3, block_events=1000, species_mu=true, reservoirs=[nothing, res],
             ladder_solute=N + 1, ladder_nu=1.0, ladder_wl_events=8000, debug_check_every=9000)),
+        ("coupling ladder + local MC kernel + adaptive η", flex,
+         (; events=events, sample_every=3, block_events=1000, species_mu=true, reservoirs=[nothing, res],
+            ladder_solute=N + 1, ladder_nu=1.0, ladder_adapt_blocks=true, mc_kernel_rate=1.0, mc_δ=0.15, mc_δθ=0.4,
+            mc_local_radius=1.8, debug_check_every=9000)),
     ]
     for (name, sys0, kw) in cases
         @testset "$name" begin
@@ -77,8 +84,8 @@ end
         end
     end
     # wall-clock stop: a zero budget stops at once, the run then completes unchanged
-    sA = deepcopy(rigid); a = MCm.run_rigid_ekmc!(sA, ff; cases[3][3]...)
-    sB = deepcopy(rigid); r = MCm.init_rigid_ekmc_run(sB, ff; cases[3][3]...)
+    sA = deepcopy(rigid); a = MCm.run_rigid_ekmc!(sA, ff; cases[4][3]...)
+    sB = deepcopy(rigid); r = MCm.init_rigid_ekmc_run(sB, ff; cases[4][3]...)
     MCm.advance_rigid_ekmc!(r, sB, ff; until=5000)
     MCm.advance_rigid_ekmc!(r, sB, ff; wall_seconds=-1.0)
     @test r.ev == 8192                                     # stops at the first 4096-event check

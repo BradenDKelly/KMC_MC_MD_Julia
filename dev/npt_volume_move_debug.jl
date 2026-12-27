@@ -104,7 +104,7 @@ println("  max_dlnV = $max_dlnV")
 println("  vol_move_every = $vol_move_every")
 println()
 println("Volume move acceptance formula (from code inspection):")
-println("  log_acc = -β * (ΔU + Pext * ΔV) + N * (lnV_new - lnV_old)")
+println("  log_acc = -β * (ΔU + Pext * ΔV) + (N + 1) * (lnV_new - lnV_old)")
 println("  accept_prob = exp(log_acc) if log_acc < 0, else 1.0")
 println("  accept if: log_acc >= 0 OR rand() < exp(log_acc)")
 println()
@@ -214,9 +214,9 @@ open(debug_file, "w") do io
         
         # Terms in the acceptance formula
         Pext_DeltaV = P_target * ΔV_debug
-        jac_term = N_debug * lnV_ratio
+        jac_term = (N_debug + 1) * lnV_ratio
         
-        # Exact formula from code: log_acc = -β * (ΔU + Pext * ΔV) + N * (lnV_new - lnV_old)
+        # Exact formula from code: log_acc = -β * (ΔU + Pext * ΔV) + (N + 1) * (lnV_new - lnV_old)
         exponent_total = -β * (ΔU_debug + Pext_DeltaV) + jac_term
         accept_prob = exponent_total >= 0.0 ? 1.0 : exp(exponent_total)
         
@@ -253,7 +253,7 @@ println("Summary")
 println("=" ^ 80)
 println()
 println("Formula verified from code (line 398 of src/MC/LJMC.jl):")
-println("  log_acc = -β * (ΔU + Pext * ΔV) + N * (lnV_new - lnV_old)")
+println("  log_acc = -β * (ΔU + Pext * ΔV) + (N + 1) * (lnV_new - lnV_old)")
 println()
 println("Breakdown:")
 println("  Term 1: -β * (ΔU + Pext * ΔV)  (energy + pressure work)")
