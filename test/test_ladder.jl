@@ -408,4 +408,32 @@ end
     @test within3σ(μ_oc, eμ_oc, μ_st, eμ_st)
     @test within3σ(μ_mb, eμ_mb, μ_st, eμ_st)
     @test within3σ(MCm.mean(lad.U), MCm.stderr(lad.U), MCm.mean(stock.U), MCm.stderr(stock.U))
+    # relocation rate of the whole dimers scaled by 0.02 (`species_rate_scale`, MIX_RELOC_SCALE of dev/mixture_ekmc.jl): a constant
+    # per-molecule factor cancels in detailed balance, so μ and U stay; relabelling must hand the factor over (c = 0 for the
+    # fractional molecule of a hub ladder, 0.02 for every whole dimer). Four independent seeds, error = max(seed SE, inverse-variance
+    # jackknife SE): the jackknife error of ONE run of this length is ~20 % too small, with and without the scale (24 seeds each).
+    c = 0.02; nseed = 4
+    runs = map(1:nseed) do k
+        ssys = deepcopy(S.sys); ssys.rng = Xoshiro(500 + k)
+        sc = MCm.init_rigid_ekmc_run(ssys, S.ff; events=events, sample_every=1, block_events=events ÷ 25, species_mu=true,
+                                     reservoirs=[nothing, S.res], ladder_solute=N + 1, ladder_nu=ν, ladder_wl_events=events ÷ 3,
+                                     ladder_eta_ramp=μ_st / T, ladder_jump=true, ladder_local=true, local_solvent=true, solvent_flexible=true,
+                                     solvent_nu=ν / N, mc_δ=0.15, mc_δθ=0.4, ladder_relabel_nu=ν, debug_check_every=events ÷ 4,
+                                     species_rate_scale=[1.0, c])
+        MCm.advance_rigid_ekmc!(sc, ssys, S.ff)
+        @test sc.ladder.n_relabel > 1000
+        @test all(sc.ek.c[i] == c for i in N+1:N+nd if i != sc.ladder.solute) && all(sc.ek.c[1:N] .== 1.0)
+        @test relabel_drift(sc, ssys, S.ff) < 1e-9
+        qs = MCm.rigid_ekmc_results(sc)
+        (; oc=MCm.ladder_mu_occupancy(sc.ladder, T), mb=MCm.ladder_mu_mbar(sc.ladder, T), U=(MCm.mean(qs.U), MCm.stderr(qs.U)))
+    end
+    function seed_mean(v)
+        x = first.(v); m = sum(x) / nseed
+        return m, max(sqrt(sum(abs2, x .- m) / (nseed * (nseed - 1))), 1 / sqrt(sum(1 / e^2 for (_, e) in v)))
+    end
+    μ_so, eμ_so = seed_mean([r.oc for r in runs]); μ_sm, eμ_sm = seed_mean([r.mb for r in runs]); U_s, eU_s = seed_mean([r.U for r in runs])
+    @info "same, dimer relocations × $c, $nseed seeds" μ_so eμ_so μ_sm eμ_sm U_s eU_s MCm.mean(stock.U)
+    @test within3σ(μ_so, eμ_so, μ_st, eμ_st)
+    @test within3σ(μ_sm, eμ_sm, μ_st, eμ_st)
+    @test within3σ(U_s, eU_s, MCm.mean(stock.U), MCm.stderr(stock.U))
 end

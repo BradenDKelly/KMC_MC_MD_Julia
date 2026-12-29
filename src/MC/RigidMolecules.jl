@@ -2735,8 +2735,6 @@ function init_rigid_ekmc_run(sys::RigidSystem, ff::SiteForceField; events::Int,
                          neighbor_cells::Bool=false, solvent_flexible::Bool=false, solvent_site_a::Float64=NaN,
                          solvent_φ::Float64=NaN, device::Symbol=:none, device_precision::Symbol=:double)
     _require_recip(sys, ff, "run_rigid_ekmc!")
-    Pext === nothing || sys.dev === nothing ||
-        error("run_rigid_ekmc!: device pair rows (attach_device_pairs!) are NVT only")
     N = sys.n_mol
     λ = mc_kernel_rate
     flex_mols = [i for i in 1:N if isflexible(sys.templates[sys.tmpl[i]])]
@@ -2864,7 +2862,6 @@ function init_rigid_ekmc_run(sys::RigidSystem, ff::SiteForceField; events::Int,
                                     φmax=isnan(solvent_φ) ? mc_δθ : solvent_φ)
     end
     if device !== :none                                  # device pair rows (DESIGN §15 G2): rows and solvent candidates
-        Pext === nothing || error("run_rigid_ekmc!: device pair rows are NVT only")
         np = slmoves === nothing ? 1 : length(slmoves.kinds) * length(slmoves.mols) + 1
         attach_device_pairs!(sys, ff; backend=device, precision=device_precision, max_poses=max(np, 64))
         slmoves === nothing || slm_attach_device!(slmoves, sys, ff)
@@ -3246,7 +3243,8 @@ function advance_rigid_ekmc!(r::RigidEKMCRun, sys::RigidSystem, ff::SiteForceFie
             else
                 rigid_ekmc_volume_move!(ek, sys, ff, Pext, max_dV_current; p=p_cmp)
             end
-            # the COM rescaling changes every pair distance: all stored candidate energies are stale
+            # the COM rescaling changes every pair distance: all stored candidate energies are stale (device state too: the
+            # rebuild inside the volume move re-uploaded L, every pose and, with PME, every stencil: dp_sync!, recip_rebuild!)
             slmoves === nothing || slm_rebuild_all!(slmoves, sys, ff)
             p_part_sum = 0.0; p_part_t = 0.0
             vol_moves += 1

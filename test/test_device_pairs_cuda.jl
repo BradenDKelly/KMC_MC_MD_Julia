@@ -27,6 +27,11 @@ end
     dp_ekmc_check(:cuda)
 end
 
+@testset "NPT eKMC with device pair rows and candidate bank on CUDA: same trajectory as the host" begin
+    CUDA.functional() || error("CUDA not functional on $(gethostname())")
+    dp_npt_check(:cuda)
+end
+
 include(joinpath(@__DIR__, "test_pme_ekmc.jl"))                   # SPME mesh path (host), then its gather engine on CUDA
 @testset "SPME mesh path, gather engine on CUDA: incremental = host rebuild" begin
     CUDA.functional() || error("CUDA not functional on $(gethostname())")

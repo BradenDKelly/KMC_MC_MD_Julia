@@ -97,3 +97,49 @@ end
 @testset "Device pair rows inside eKMC (attach_device_pairs!, CPU backend, :double): incremental = host rebuild (G2)" begin
     dp_ekmc_check(:cpu)
 end
+
+"""NPT eKMC with device rows, candidate bank and (PME) mesh gathers on `backend`: the same trajectory as the host run."""
+function dp_npt_check(backend::Symbol)
+    for coul in (:rf, :ewald, :pme)
+        @testset "$coul" begin
+            ff, s0 = dp_water(60, 7; coul=coul === :pme ? :ewald : coul, rc=5.0)
+            MCd.minimize_rigid!(s0, ff; nsteps=200)
+            coul === :ewald && MCd.attach_ewald!(s0, ff; rtol=1e-5, precision=:double)
+            coul === :pme && MCd.attach_pme!(s0, ff; K=16, order=4)
+            ν = MCd.estimate_relocation_rate(deepcopy(s0), ff; events=300) / s0.n_mol
+            V0 = s0.L^3
+            function start()
+                sys = deepcopy(s0)
+                r = MCd.init_rigid_ekmc_run(sys, ff; events=600, sample_every=1, block_events=100, Pext=0.5, max_dV=0.03 * V0,
+                                            vol_every_events=20, vol_equil_moves=5, local_solvent=true, solvent_nu=ν, mc_δ=0.1, mc_δθ=0.3)
+                return sys, r
+            end
+            sh, rh = start(); sd, rd = start()
+            MCd.attach_device_pairs!(sd, ff; backend=backend, precision=:double, max_poses=length(rd.slmoves.kinds) * length(rd.slmoves.mols) + 1)
+            coul === :pme && MCd.pme_attach_device!(sd.recip, sd; backend=backend)
+            MCd.slm_attach_device!(rd.slmoves, sd, ff)
+            for stop in (590, 600)                                       # inside a volume period and right after a volume move
+                MCd.advance_rigid_ekmc!(rh, sh, ff; until=stop); MCd.advance_rigid_ekmc!(rd, sd, ff; until=stop)
+                scale = max(1.0, maximum(abs.(rh.ek.phi)))
+                @test rd.vol_moves == rh.vol_moves == stop ÷ 20
+                @test sd.L ≈ sh.L rtol = 1e-9
+                @test rd.n_reloc == rh.n_reloc && rd.slmoves.n_move == rh.slmoves.n_move      # the same events
+                @test maximum(abs.(rd.ek.phi .- rh.ek.phi)) < 1e-7 * scale
+                @test rd.t_total ≈ rh.t_total rtol = 1e-7
+                @test sd.dev.D.prm.L == sd.L                                 # the kernel uses the current box
+            end
+            @test sd.L^3 != V0 && sum(rd.slmoves.n_move) > 50
+            φ = copy(rd.ek.phi); scale = max(1.0, maximum(abs.(φ)))
+            @test MCd.slm_check!(rd.slmoves, sd, ff) < 1e-9 * scale
+            MCd.rebuild_rigid_ekmc!(rd.ek, sd, ff)                             # host pair loop
+            @test maximum(abs.(φ .- rd.ek.phi)) < 1e-9 * scale
+            # the device rows themselves against the host pair energies in the rescaled box
+            U, _ = (MCd.dp_stage_pose!(sd.dev.D, 1, sd, 1); MCd.dp_upload_poses!(sd.dev.D, 1); MCd.dp_rows!(sd.dev.D, 1))
+            @test maximum(abs(U[j] - first(MCd.pair_energy_virial(sd, ff, 1, j))) for j in 2:sd.n_mol) < 1e-9 * scale
+        end
+    end
+end
+
+@testset "NPT eKMC with device pair rows and candidate bank (CPU backend): same trajectory as the host" begin
+    dp_npt_check(:cpu)
+end

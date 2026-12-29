@@ -15,6 +15,11 @@ Continues from its checkpoint; exits 0 with "DONE" when complete, or after wall_
 Env: NPT_N (500), NPT_PREP_NVT (1000 sweeps), NPT_PREP_NPT (3000 sweeps), NPT_VOL_EVERY (events, 5000), NPT_VOL_EQUIL (500 moves).
 =#
 using MolSim, Random, Printf, Dates, Serialization, StaticArrays
+# NPT_DEVICE=cuda (local mode): pair rows, candidate bank and, with PME, the mesh gathers on the GPU (environment with CUDA);
+# output and checkpoint get the suffix _cuda. Device state is never serialized: detached around checkpoints.
+const NPT_DEVICE = Symbol(get(ENV, "NPT_DEVICE", "none"))
+NPT_DEVICE in (:none, :cpu, :cuda) || error("NPT_DEVICE must be none, cpu or cuda")
+NPT_DEVICE === :cuda && @eval using CUDA
 const MCm = MolSim.MC
 
 mode = ARGS[1]; elec = Symbol(ARGS[2]); seed = parse(Int, ARGS[3]); outdir = ARGS[4]
@@ -54,7 +59,9 @@ if mode == "prep"
 end
 
 amount = parse(Int, ARGS[5]); wall = parse(Float64, ARGS[6]); t_start = time()
-ck = joinpath(outdir, "$(mode)_$(base).jls"); out = joinpath(outdir, "$(mode)_$(base).txt")
+mode == "local" || NPT_DEVICE === :none || error("NPT_DEVICE is for local mode")
+sfx = NPT_DEVICE === :none ? "" : "_$(NPT_DEVICE)"
+ck = joinpath(outdir, "$(mode)_$(base)$(sfx).jls"); out = joinpath(outdir, "$(mode)_$(base)$(sfx).txt")
 isfile(ck * ".final") && (println("DONE (already complete)"); exit(0))
 elapsed() = time() - t_start
 se(x) = sqrt(sum(abs2, x .- sum(x) / length(x)) / (length(x) - 1) / length(x))
@@ -99,11 +106,26 @@ else
                                     debug_check_every=1_000_000)
     end
     constE = MCm.wolf_constant_energy(sys, ff)
+    function dev_attach!()
+        NPT_DEVICE === :none && return nothing
+        S = r.slmoves
+        MCm.attach_device_pairs!(sys, ff; backend=NPT_DEVICE, precision=:double, max_poses=length(S.kinds) * length(S.mols) + 1)
+        sys.recip isa MCm.PMERecip && MCm.pme_attach_device!(sys.recip, sys; backend=NPT_DEVICE)
+        MCm.slm_attach_device!(S, sys, ff)
+        return nothing
+    end
+    function dev_detach!()
+        sys.dev = nothing; r.slmoves.dbase = 0
+        r.slmoves.crP === nothing || (r.slmoves.crP.dev = nothing)
+        sys.recip isa MCm.PMERecip && (sys.recip.dev = nothing; sys.recip.backend = :cpu)
+        return nothing
+    end
+    dev_attach!()
     while r.ev < amount && elapsed() < wall
         t0 = time(); e0 = r.ev
         MCm.advance_rigid_ekmc!(r, sys, ff; wall_seconds=min(1800.0, wall - elapsed()))
         dt = time() - t0; global cpu += dt
-        save(ck, (sys, r, cpu))
+        dev_detach!(); save(ck, (sys, r, cpu)); r.ev < amount && dev_attach!()
         @printf(io, "# checkpoint ev %d of %d  cpu %.0f s  %.0f ev/s  vol_moves %d  rho now %.4f\n", r.ev, amount, cpu, (r.ev - e0) / dt, r.vol_moves, N / sys.L^3 * gcm3); flush(io)
     end
     if r.ev >= amount

@@ -348,7 +348,7 @@ Route the real-space + LJ rows of `ff` (`eval_row!`: eKMC events, candidate rebu
 kernel: the device keeps the committed poses (synced in `molecule_committed!` and at eKMC rebuilds) and a row is one launch
 of N tasks for the moved molecule's current pose. Other force fields (e.g. an LJ-only copy) stay on the host. `precision =
 :double` reproduces `pair_energy_virial` to rounding (the debug rebuild, on the host, is the check); `:mixed` follows the
-GROMACS convention (DESIGN §15.3). NVT only (a volume change rescales every pose: `run_rigid_ekmc!` refuses Pext with it).
+GROMACS convention (DESIGN §15.3). NVT and NPT eKMC: a volume move rebuilds the state, which re-uploads L and every pose.
 """
 function attach_device_pairs!(sys::RigidSystem, ff::SiteForceField; backend::Symbol=:cpu, precision::Symbol=:double,
                               max_poses::Int=64)

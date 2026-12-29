@@ -29,11 +29,16 @@ ckpt_every = parse(Float64, get(ENV, "SPCE_CKPT_EVERY", "1800"))
 gro = get(ENV, "MIX_GRO", "/shared/kmc_polyatomic/gromacs_fe/mixtures/$mix/nvt.gro")
 wl_1t = get(ENV, "MIX_LADDER_WL1T", "0") == "1"   # 1/t Wang–Landau (Belardinelli & Pereyra 2007): η keeps adapting through production
 relabel = parse(Float64, get(ENV, "MIX_LADDER_RELABEL", "0"))   # CFCMC identity relabelling at λ = 1, rate = relabel·ν_ladder (0 = off)
+# relocation rate of every whole FLEXIBLE molecule × this constant (`species_rate_scale`, exact: a constant per-molecule factor
+# cancels in detailed balance; rigid water keeps 1). A random insertion of a flexible ethanol succeeds once in 2e4–1e5 landings
+# (JOURNAL 2026-12-09), so at scale 1 relocation chains take 85–98 % of the events and the ladder stands still meanwhile.
+reloc_scale = parse(Float64, get(ENV, "MIX_RELOC_SCALE", "1"))
+reloc_scale > 0 || error("MIX_RELOC_SCALE must be > 0")
 pool_M = parse(Int, get(ENV, "MIX_POOL_M", "20000"))         # conformers per flexible species (20000 as the dilute runs; smaller only for smoke tests)
 coulomb_req = Symbol(get(ENV, "MIX_COULOMB", "rf"))          # rf (ε_rf = ∞) | ewald (α from ewald-rtol 1e-5 at 10 Å) | pme (SPME mesh path)
 coulomb_req in (:rf, :ewald, :pme, :wolf) || error("MIX_COULOMB must be rf, ewald, pme or wolf")   # wolf: α = 0.2/Å (as the dilute runs)
 coulomb = coulomb_req === :pme ? :ewald : coulomb_req
-out = joinpath(outdir, "mix_$(mix)_$(mode)_seed$(seed)$(coulomb_req === :rf ? "" : "_$(coulomb_req)")$(wl_1t ? "_wl1t" : "")$(relabel > 0 ? "_rl" : "").txt")
+out = joinpath(outdir, "mix_$(mix)_$(mode)_seed$(seed)$(coulomb_req === :rf ? "" : "_$(coulomb_req)")$(wl_1t ? "_wl1t" : "")$(relabel > 0 ? "_rl" : "")$(reloc_scale != 1 ? "_cs" : "").txt")
 
 function setup(io)
     solutes = mix == "mixEW" ? [:ethanol_flex] : [:ethanol_flex, :methanol_itp]
@@ -93,9 +98,11 @@ function setup(io)
         @printf(io, "# species %d (%s): ΔU_tail = %.4f, E_const = %.4f kJ/mol\n", k, m.templates[k].name, ΔU_tail[k] * kJ, E_const[k] * kJ)
     end
     δ = 0.1 / m.σ_angstrom * 3.0; δθ = 0.3
+    rscale = reloc_scale == 1 ? nothing : [MCm.isflexible(t) ? reloc_scale : 1.0 for t in m.templates]
+    rscale === nothing || println(io, "# relocation rate of the flexible species scaled by $(reloc_scale)")
     if mode == "stock"
         r = MCm.init_rigid_ekmc_run(sys, ff; events=events, sample_every=100, block_events=max(25, events ÷ 25), species_mu=true,
-                                    reservoirs=reservoirs, debug_check_every=events ÷ 10)
+                                    reservoirs=reservoirs, debug_check_every=events ÷ 10, species_rate_scale=rscale)
     else
         # ν from a stock-eKMC pilot (SPCE_NU_SOURCE=ekmc of the dilute runs): per-molecule time-weighted ⟨R/N⟩
         tp = time(); npil = parse(Int, get(ENV, "MIX_PILOT", string(4000 * length(tmpl))))   # stock pilot events (default as the dilute runs)
@@ -112,7 +119,7 @@ function setup(io)
                 npil, time() - tp, R_mc, join([@sprintf("%.3e", Rsp[k]) for k in spec], " "), fr, m.templates[tmpl[fr]].name, βμ_guess)
         flush(io)
         r = MCm.init_rigid_ekmc_run(sys, ff; events=events, sample_every=100, block_events=max(25, events ÷ 25), species_mu=true,
-                                    reservoirs=reservoirs, debug_check_every=events ÷ 10, mc_δ=δ, mc_δθ=δθ,
+                                    reservoirs=reservoirs, debug_check_every=events ÷ 10, species_rate_scale=rscale, mc_δ=δ, mc_δθ=δθ,
                                     ladder_solute=fr, ladder_nu=30.0 * R_mc, ladder_wl_events=round(Int, 0.35 * events),
                                     ladder_eta_ramp=βμ_guess, ladder_jump=true, ladder_jump_max=3, ladder_local=true, ladder_wl_1t=wl_1t, ladder_relabel_nu=relabel * 30.0 * R_mc,
                                     local_internal=MCm.isflexible(m.templates[tmpl[fr]]), local_solvent=true, solvent_flexible=true, solvent_nu=R_mc)
@@ -142,6 +149,7 @@ function report(io, r, ctx)
         corr = (E_const[k] + ΔU_tail[k]) * kJ
         @printf(io, "RESULT ladder mu_ex %s = MBAR %.3f ± %.3f, occupancy %.3f ± %.3f kJ/mol (GROMACS-comparable); WL stages %d frozen at %d; rung t = %s\n",
                 names[k], mb * kJ + corr, emb * kJ, oc * kJ + corr, eoc * kJ, sm.wl_stages, sm.ev_frozen, join([@sprintf("%.3f", x) for x in sm.frac_rung], " "))
+        println(io, "# moves: relocations $(ek.relocations), recouplings $(L.n_recouple), decouplings $(L.n_decouple), solvent L-moves $(r.slmoves === nothing ? 0 : sum(r.slmoves.n_move)), L-moves of the fractional molecule $(r.lmoves === nothing ? 0 : sum(r.lmoves.n_move_rung))")
         L.relabel_ν > 0 && println(io, "# ladder identity relabellings at λ = 1: $(sm.n_relabel)")
     end
     flush(io)
