@@ -382,3 +382,19 @@ end
         @test abs(-(E(1 + h) - E(1 - h)) / (2h) - W) <= 1e-8 * abs(E(1.0))
     end
 end
+
+# set_recip_backend!(sys, S, backend) (used around checkpoints): host state untouched, backend arrays equal to it afterwards.
+@testset "moving the Ewald products and the L-move candidates between backends keeps the committed state" begin
+    for prec in (:double, :mixed)
+        m, sys, _ = ewald_water(24, 7; precision=prec); ff = m.ff; N = sys.n_mol
+        S = MCe.SolventLocalMoves(sys, ff, collect(1:N); kinds=[MCe.LM_T, MCe.LM_R], a=0.1, θmax=0.3, ν=1.0, νD=1.0)
+        S0 = copy(sys.recip.S); c0 = copy(S.crS); u0 = copy(S.cr_u)
+        MCe.set_recip_backend!(sys, S, :cpu)
+        C = prec === :mixed ? ComplexF32 : ComplexF64
+        @test sys.recip.precision === prec && sys.recip.backend === :cpu
+        @test sys.recip.S == S0 && S.crS == c0 && S.cr_u == u0
+        @test sys.recip.Sd == convert(Matrix{C}, S0) && S.crSd == convert(Matrix{C}, c0)
+    end
+    m, sys, _ = ewald_water(24, 7); sys.recip = nothing
+    @test MCe.set_recip_backend!(sys, nothing, :cpu) === nothing
+end

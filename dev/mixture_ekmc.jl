@@ -38,6 +38,10 @@ pool_M = parse(Int, get(ENV, "MIX_POOL_M", "20000"))         # conformers per fl
 coulomb_req = Symbol(get(ENV, "MIX_COULOMB", "rf"))          # rf (ε_rf = ∞) | ewald (α from ewald-rtol 1e-5 at 10 Å) | pme (SPME mesh path)
 coulomb_req in (:rf, :ewald, :pme, :wolf) || error("MIX_COULOMB must be rf, ewald, pme or wolf")   # wolf: α = 0.2/Å (as the dilute runs)
 coulomb = coulomb_req === :pme ? :ewald : coulomb_req
+# exact Ewald only: reciprocal-space products on :cpu or :cuda (needs MIX_DEVICE=cuda, which loads CUDA). Never serialized, as above.
+const EWALD_BACKEND = Symbol(get(ENV, "MIX_EWALD_BACKEND", "cpu"))
+EWALD_BACKEND in (:cpu, :cuda) || error("MIX_EWALD_BACKEND must be cpu or cuda")
+EWALD_BACKEND === :cuda && MIX_DEVICE !== :cuda && error("MIX_EWALD_BACKEND=cuda needs MIX_DEVICE=cuda")
 out = joinpath(outdir, "mix_$(mix)_$(mode)_seed$(seed)$(coulomb_req === :rf ? "" : "_$(coulomb_req)")$(wl_1t ? "_wl1t" : "")$(relabel > 0 ? "_rl" : "")$(reloc_scale != 1 ? "_cs" : "").txt")
 
 function setup(io)
@@ -73,7 +77,7 @@ function setup(io)
     if coulomb_req === :pme                                  # GROMACS defaults: fourier-spacing 0.12 nm, pme-order 4
         MCm.attach_pme!(sys, ff; rtol=1e-5, spacing=1.2 / m.σ_angstrom, order=4)
     elseif coulomb === :ewald
-        MCm.attach_ewald!(sys, ff; rtol=1e-5, backend=Symbol(get(ENV, "MIX_EWALD_BACKEND", "cpu")))
+        MCm.attach_ewald!(sys, ff; rtol=1e-5, backend=EWALD_BACKEND)
     end
     ncap, _ = MCm.capped_overlaps(sys, ff, 1)
     @printf(io, "# %s %s seed %d  %s  %d molecules (%s), L = %.4f Å (GROMACS NVT box), T = 300 K, %s, site cut-off 10 Å, cap kT100\n",
@@ -166,11 +170,12 @@ if !isempty(ckpt) && isfile(ckpt)
     println(io, "# resumed from checkpoint at event $(r.ev) of $(r.events)  $(Dates.now())  host=$(gethostname())"); flush(io)
 else
     io = open(out, "w"); sys, r, ff, ctx = setup(io)
-    isempty(ckpt) || save_checkpoint(ckpt, (sys, r, ff, ctx))
+    isempty(ckpt) || (MCm.set_recip_backend!(sys, r.slmoves, :cpu); save_checkpoint(ckpt, (sys, r, ff, ctx)))
 end
 function dev_attach!(sys, r, ff)
     MIX_DEVICE === :none && return nothing
     S = r.slmoves
+    MCm.set_recip_backend!(sys, S, EWALD_BACKEND)
     np = S === nothing ? 1 : length(S.kinds) * length(S.mols) + 1
     MCm.attach_device_pairs!(sys, ff; backend=MIX_DEVICE, precision=:double, max_poses=max(np, 64))
     S === nothing || MCm.slm_attach_device!(S, sys, ff)
@@ -180,12 +185,13 @@ end
 function dev_detach!(sys, r)
     sys.dev = nothing
     S = r.slmoves
+    MCm.set_recip_backend!(sys, S, :cpu)
     S === nothing || (S.dbase = 0; S.crP === nothing || (S.crP.dev = nothing))
     sys.recip isa MCm.PMERecip && (sys.recip.dev = nothing; sys.recip.backend = :cpu)
     return nothing
 end
 dev_attach!(sys, r, ff)
-MIX_DEVICE === :none || println(io, "# device $(MIX_DEVICE): pair rows, solvent-candidate bank$(sys.recip isa MCm.PMERecip ? ", PME mesh gathers" : "") ($(Dates.now()), host $(gethostname()))")
+MIX_DEVICE === :none || println(io, "# device $(MIX_DEVICE): pair rows, solvent-candidate bank$(sys.recip isa MCm.PMERecip ? ", PME mesh gathers" : sys.recip isa MCm.EwaldRecip ? ", Ewald products on $(sys.recip.backend)" : "") ($(Dates.now()), host $(gethostname()))")
 while r.ev < r.events
     left = wall - (time() - t_script); left > 0 || break
     t0 = time()

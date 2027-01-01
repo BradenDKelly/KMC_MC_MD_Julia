@@ -1,7 +1,7 @@
 # CUDA backend of the reciprocal-space Ewald products (DESIGN §13.3 E2): the same bookkeeping as test_ewald_ekmc.jl on the
 # GPU, rows and candidate products equal to the CPU backend, incremental = rebuild. Run in an environment with CUDA:
 #   julia --project=/shared/kmc_polyatomic/envs/molsim_gpu test/test_ewald_cuda.jl
-using Test, Random
+using Test, Random, Serialization
 using CUDA
 using MolSim
 const MCg = MolSim.MC
@@ -70,4 +70,36 @@ end
     # worst-case drift of 50 single-precision increments: each ≤ γ Σ_k c_k |S_cand||ΔS|, |ΔS| ≤ 2 max|S|
     Smax = max(maximum(abs.(sysg.recip.S)), maximum(abs.(S.crS)))
     @test MCg.slm_check!(S, sysg, ff) <= 50 * γ32(2Nk + 4) * sum(sysg.recip.c) * 2Smax * Smax
+end
+
+# Checkpoint of a run with the Ewald products on the GPU (dev/mixture_ekmc.jl, MIX_EWALD_BACKEND=cuda): moved to :cpu, serialized,
+# read back and moved to :cuda, it continues the uninterrupted run, and the saved state holds no device array.
+@testset "CUDA Ewald: checkpoint/restart with solvent L-moves, $prec" for prec in (:double, :mixed)
+    m, sys, _ = ewald_water(40, 12; precision=prec); ff = m.ff
+    kw = (; events=1200, sample_every=2, block_events=200, local_solvent=true, solvent_nu=1.0, mc_δ=0.1, mc_δθ=0.3)
+    sA = deepcopy(sys); MCg.set_recip_backend!(sA, nothing, :cuda)
+    a = MCg.init_rigid_ekmc_run(sA, ff; kw...); MCg.advance_rigid_ekmc!(a, sA, ff)
+    sB = deepcopy(sys); MCg.set_recip_backend!(sB, nothing, :cuda)
+    b = MCg.init_rigid_ekmc_run(sB, ff; kw...)
+    @test b.slmoves.crSd isa CuArray
+    for stop in (1, 333, 800)
+        MCg.advance_rigid_ekmc!(b, sB, ff; until=stop)
+        MCg.set_recip_backend!(sB, b.slmoves, :cpu)
+        @test sB.recip.precision === prec
+        for x in (sB.recip.Sd, sB.recip.cd, sB.recip.vd, sB.recip.cwd, sB.recip.rowd, parent(sB.recip.Sdr), parent(sB.recip.cwdr),
+                  b.slmoves.crSd, b.slmoves.cr_tmpd, parent(b.slmoves.crSdr))
+            @test !(x isa CuArray)
+        end
+        io = IOBuffer(); serialize(io, (sB, b)); seekstart(io); sB, b = deserialize(io)
+        MCg.set_recip_backend!(sB, b.slmoves, :cuda)
+        @test sB.recip.Sd isa CuArray && b.slmoves.crSd isa CuArray
+        @test Array(sB.recip.Sd) == convert(Matrix{eltype(sB.recip.Sd)}, sB.recip.S)
+    end
+    MCg.advance_rigid_ekmc!(b, sB, ff)
+    @test a.ev == b.ev == 1200
+    @test a.n_reloc == b.n_reloc && a.slmoves.n_move == b.slmoves.n_move
+    tol = prec === :double ? 1e-9 : 1e-4
+    @test sA.com ≈ sB.com rtol = tol
+    @test a.ek.phi ≈ b.ek.phi rtol = tol
+    @test a.t_total ≈ b.t_total rtol = tol
 end

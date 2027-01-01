@@ -460,6 +460,21 @@ function _slm_bind_recip!(S::SolventLocalMoves, R)
     return nothing
 end
 
+"""
+    set_recip_backend!(sys, S, backend)
+
+Move the reciprocal-space Ewald arrays of `sys` and the candidate structure factors of the solvent L-moves `S` (or `nothing`)
+to `backend` (:cpu or :cuda), keeping the precision. The host arrays (`R.S`, `S.crS`) are the committed state, so nothing is
+recomputed. A run is moved to :cpu before it is serialized: device arrays never enter a checkpoint. No-op without EwaldRecip.
+"""
+function set_recip_backend!(sys, S::Union{Nothing,SolventLocalMoves}, backend::Symbol)
+    R = sys.recip
+    R isa EwaldRecip || return nothing
+    set_recip_backend!(R, backend; precision=R.precision)
+    S === nothing || _slm_bind_recip!(S, R)
+    return nothing
+end
+
 "Total solvent L-move rate at the current state (rates from cu, cs and the maintained φ; λ of the fractional molecule)."
 function slm_total_rate!(S::SolventLocalMoves, ek, β::Float64)
     λ = S.frac > 0 ? ek.lam[S.frac] : 0.0
